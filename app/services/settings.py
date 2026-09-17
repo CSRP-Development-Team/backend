@@ -1,0 +1,105 @@
+"""Guild settings access on top of the bot's `settings` collection."""
+
+import copy
+from typing import Any
+
+from app.core import db
+from app.core.cache import TtlCache
+from app.core.util import deep_merge, dotted, jsonable
+
+_cache: TtlCache[dict] = TtlCache(ttl=60)
+
+# Mirrors `base_configuration` in the bot's utils/constants.py, plus the
+# panel-only sections the dashboard writes (sessions, verification, overview).
+BASE_CONFIGURATION: dict[str, Any] = {
+    "antiping": {"enabled": False, "role": [], "bypass_role": [], "use_hierarchy": False},
+    "staff_management": {
+        "enabled": False,
+        "role": [],
+        "management_role": [],
+        "admin_role": [],
+        "channel": None,
+        "loa_role": [],
+        "ra_role": [],
+    },
+    "reduced_activity": {"enabled": False, "channel": None},
+    "punishments": {
+        "enabled": False,
+        "channel": None,
+        "kick_channel": None,
+        "ban_channel": None,
+        "bolo_channel": None,
+        "staff_alert_channel": None,
+        "staff_alert_roles": [],
+    },
+    "shift_management": {
+        "enabled": False,
+        "role": [],
+        "channel": None,
+        "quota": 0,
+        "nickname_prefix": "",
+        "maximum_staff": 0,
+        "role_quotas": [],
+    },
+    "customisation": {"prefix": ">"},
+    "shift_types": {"types": []},
+    "game_security": {"enabled": False, "webhook_channel": None, "channel": None, "role": []},
+    "game_logging": {
+        "message": {"enabled": False, "channel": None},
+        "sts": {"enabled": False, "channel": None},
+        "priority": {"enabled": False, "channel": None},
+    },
+    "ERLC": {
+        "player_logs": None,
+        "kill_logs": None,
+        "elevation_required": None,
+        "rdm_mentionables": [],
+        "rdm_channel": None,
+        "rdm_threshold": 4,
+        "rdm_window": 20,
+        "automatic_shifts": {"enabled": False, "shift_type": None},
+        "vehicle_restrictions": {"enabled": False, "cars": []},
+    },
+    "sessions": {},
+    "verification": {},
+    "server_overview": {},
+    "infractions": {"infractions": []},
+    "priorities": {},
+    "erm_log_channel": None,
+}
+
+
+async def load(guild_id: str) -> dict:
+    """Stored settings merged over the defaults, so missing keys never 500."""
+
+    async def fetch() -> dict:
+        document = {}
+        if db.available():
+            document = await db.settings_col().find_one({"_id": int(guild_id)}) or {}
+        merged = deep_merge(copy.deepcopy(BASE_CONFIGURATION), jsonable(document))
+        merged["_id"] = str(guild_id)
+        return merged
+
+    cached = _cache.get(str(guild_id))
+    if cached is not None:
+        return cached
+
+    value = await _cache.dedupe(str(guild_id), fetch)
+    _cache.set(str(guild_id), value)
+    return value
+
+
+async def save(guild_id: str, patch: dict) -> None:
+    if not db.available():
+        raise RuntimeError("MongoDB is not configured")
+
+    flat = dotted(patch)
+    if not flat:
+        return
+
+    await db.settings_col().update_one({"_id": int(guild_id)}, {"$set": flat}, upsert=True)
+    forget(guild_id)
+
+
+def forget(guild_id: str) -> None:
+    _cache.delete(str(guild_id))

@@ -1,0 +1,248 @@
+import hashlib
+import logging
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Annotated
+
+from fastapi import Depends, Header, HTTPException, Path
+
+from app import config
+from app.core import db, permissions
+from app.core.cache import TtlCache
+from app.core.util import is_snowflake
+from app.services import discord
+
+logger = logging.getLogger(__name__)
+
+_sessions: TtlCache[dict] = TtlCache(ttl=300)
+
+
+@dataclass
+class SessionUser:
+    token: str
+    id: str
+    discord_id: str
+    username: str
+    avatar: str
+
+    @property
+    def avatar_url(self) -> str:
+        return discord.avatar_url(self.discord_id, self.avatar)
+
+
+def session_cache() -> TtlCache[dict]:
+    return _sessions
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+async def create_session(user: dict, oauth: dict | None = None) -> str:
+    token = secrets.token_urlsafe(48)
+    document = {
+        "token": hash_token(token),
+        "discord_id": str(user.get("id", "")),
+        "username": user.get("global_name") or user.get("username") or "",
+        "avatar": user.get("avatar") or "",
+        "created_at": int(time.time()),
+        "expires_at": time.time() + config.SESSION_TTL,
+        "access_token": (oauth or {}).get("access_token", ""),
+        "refresh_token": (oauth or {}).get("refresh_token", ""),
+        "terminated": False,
+    }
+    await db.panel_sessions_col().insert_one(document)
+    return token
+
+
+async def destroy_session(token: str) -> None:
+    _sessions.delete(token)
+    await db.panel_sessions_col().delete_one({"token": hash_token(token)})
+
+
+async def lookup(token: str) -> dict | None:
+    if not token or not db.available():
+        return None
+
+    cached = _sessions.get(token)
+    if cached is not None:
+        return cached
+
+    async def load() -> dict | None:
+        document = await db.panel_sessions_col().find_one({"token": hash_token(token)})
+        if not document:
+            return None
+        if document.get("expires_at", 0) < time.time():
+            await db.panel_sessions_col().delete_one({"_id": document["_id"]})
+            return None
+        return document
+
+    document = await _sessions.dedupe(token, load)
+    if document is not None:
+        _sessions.set(token, document)
+    return document
+
+
+async def _session_from_header(authorization: str | None) -> SessionUser:
+    token = (authorization or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing authorization.")
+
+    document = await lookup(token)
+    if not document:
+        raise HTTPException(status_code=401, detail="Invalid or expired session.")
+
+    if document.get("terminated"):
+        raise HTTPException(status_code=403, detail={"Terminated": True})
+
+    return SessionUser(
+        token=token,
+        id=str(document.get("_id", "")),
+        discord_id=str(document.get("discord_id", "")),
+        username=str(document.get("username", "")),
+        avatar=str(document.get("avatar", "")),
+    )
+
+
+async def require_session(
+    authorization: Annotated[str | None, Header()] = None,
+) -> SessionUser:
+    return await _session_from_header(authorization)
+
+
+async def optional_session(
+    authorization: Annotated[str | None, Header()] = None,
+) -> SessionUser | None:
+    if not authorization:
+        return None
+    try:
+        return await _session_from_header(authorization)
+    except HTTPException:
+        return None
+
+
+CurrentUser = Annotated[SessionUser, Depends(require_session)]
+MaybeUser = Annotated[SessionUser | None, Depends(optional_session)]
+
+
+@dataclass
+class GuildContext:
+    user: SessionUser
+    guild_id: str
+    level: int
+    mode: str
+    granted: dict[str, bool]
+
+    @property
+    def discord_id(self) -> str:
+        return self.user.discord_id
+
+    @property
+    def username(self) -> str:
+        return self.user.username
+
+    def at_least(self, level: int) -> bool:
+        return self.level >= level
+
+    def grants(self, key: str) -> bool:
+        if self.level >= permissions.MANAGEMENT:
+            return True
+        return bool(self.granted.get(key))
+
+    def require(self, level: int, key: str = "") -> None:
+        if self.at_least(level):
+            return
+        if key and self.grants(key):
+            return
+        raise HTTPException(status_code=403, detail="You do not have permission to do that.")
+
+
+async def guild_context(
+    guild_id: Annotated[str, Path(alias="guild_id")],
+    user: CurrentUser,
+) -> GuildContext:
+    if not is_snowflake(guild_id):
+        raise HTTPException(status_code=404, detail="Unknown server.")
+
+    resolved = await permissions.resolve(guild_id, user.discord_id)
+    if resolved["level"] <= 0 and not resolved["permissions"]:
+        raise HTTPException(status_code=403, detail="You do not have access to that server.")
+
+    return GuildContext(
+        user=user,
+        guild_id=guild_id,
+        level=resolved["level"],
+        mode=resolved["mode"],
+        granted=resolved["permissions"],
+    )
+
+
+Guild = Annotated[GuildContext, Depends(guild_context)]
+
+
+async def optional_guild_context(
+    guild_id: Annotated[str, Path(alias="guild_id")],
+    user: MaybeUser,
+) -> GuildContext | None:
+    """Guild access when a session is present, `None` when it is not.
+
+    Used by routes the public server page reaches without a login; those check
+    `None` and fall back to whatever the guild has chosen to make public.
+    """
+    if user is None or not is_snowflake(guild_id):
+        return None
+
+    resolved = await permissions.resolve(guild_id, user.discord_id)
+    if resolved["level"] <= 0 and not resolved["permissions"]:
+        return None
+
+    return GuildContext(
+        user=user,
+        guild_id=guild_id,
+        level=resolved["level"],
+        mode=resolved["mode"],
+        granted=resolved["permissions"],
+    )
+
+
+MaybeGuild = Annotated[GuildContext | None, Depends(optional_guild_context)]
+
+
+async def staff_context(context: Guild) -> GuildContext:
+    context.require(permissions.MODERATOR)
+    return context
+
+
+StaffGuild = Annotated[GuildContext, Depends(staff_context)]
+
+
+async def management_context(context: Guild) -> GuildContext:
+    context.require(permissions.MANAGEMENT)
+    return context
+
+
+ManagementGuild = Annotated[GuildContext, Depends(management_context)]
+
+
+def require_static_token(
+    x_static_token: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
+    """Guards the `/Internal/*` and `Sync*` routes the bot pushes to."""
+
+    expected_static = config.PANEL_STATIC_AUTH
+    expected_internal = config.INTERNAL_API_AUTH
+
+    if expected_static and x_static_token == expected_static:
+        return
+    if expected_internal and authorization == expected_internal:
+        return
+
+    raise HTTPException(status_code=401, detail="Invalid authorization.")
+
+
+InternalAuth = Depends(require_static_token)

@@ -1,0 +1,11 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+# pymongo < 4.10 routes TLS through pyOpenSSL, which breaks against Atlas on
+# hosts with a mismatched service_identity (no SICertificateError attribute).
+# 4.10+ dropped pyOpenSSL and uses stdlib ssl, so keep this floor.
+motor>=3.7,<4
+pymongo>=4.10,<5
+httpx==0.28.1
+python-decouple==3.8
+python-multipart==0.0.20
+pydantic==2.10.4
