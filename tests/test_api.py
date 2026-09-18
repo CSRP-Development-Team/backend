@@ -1569,3 +1569,5 @@ async def test_positions_endpoint_drops_players_with_no_location(client, auth_he
     assert players[0]["X"] == -120.5
     assert players[0]["Z"] == 40.25
     assert players[0]["Flagged"] is False
+    # Both counts, so the map can say why it looks empty.
+    assert response.json()["Total"] == 2
