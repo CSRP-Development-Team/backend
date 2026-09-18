@@ -5,8 +5,8 @@ from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
 from app.core.auth import Guild, MaybeGuild, StaffGuild
-from app.core.util import text
-from app.services import erlc, prc
+from app.core.util import now, text
+from app.services import erlc, prc, scanner
 from app.services.erlc import ErlcUnavailable
 
 logger = logging.getLogger(__name__)
@@ -160,6 +160,57 @@ async def erlc_vehicles(context: Guild):
     except ErlcUnavailable as error:
         return _unavailable(error)
     return {"Vehicles": snapshot["Vehicles"]}
+
+
+@router.get("/{guild_id}/GetERLCPositions")
+async def positions(context: Guild):
+    """Where everyone is, for the live map.
+
+    Coordinates are map units: 0,0 is the centre of the official 3121 pixel map,
+    positive X right and positive Z down. Players ER:LC gave no location for are
+    left out rather than drawn at the origin.
+    """
+    await scanner.ensure(context.guild_id)
+
+    try:
+        body = await erlc.snapshot(context.guild_id)
+    except ErlcUnavailable as error:
+        return _unavailable(error)
+
+    flags = scanner.flags_for(context.guild_id)
+    players = []
+
+    for entry in erlc.rows(body, "Players"):
+        parsed = erlc.player_entry(entry)
+        location = parsed["Location"]
+        if not location:
+            continue
+
+        flag = flags.get(parsed["ID"])
+        players.append(
+            {
+                "Name": parsed["Name"],
+                "ID": parsed["ID"],
+                "Team": parsed["Team"],
+                "Permission": parsed["Permission"],
+                "Callsign": parsed["Callsign"],
+                "WantedStars": parsed["WantedStars"],
+                "X": location["X"],
+                "Z": location["Z"],
+                "Postal": location["Postal"],
+                "Street": location["Street"],
+                "Flagged": flag is not None,
+                "FlagReason": flag["reason"] if flag else "",
+            }
+        )
+
+    return {
+        "Players": players,
+        "FetchedAt": now(),
+        # False means movement flags are not being calculated yet, so the map
+        # should not imply that nobody is suspicious.
+        "Scanning": scanner.scanning(context.guild_id),
+    }
 
 
 @router.get("/{guild_id}/GetCalibration")

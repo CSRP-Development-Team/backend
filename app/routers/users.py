@@ -26,6 +26,7 @@ PREFERENCE_KEYS = [
     "ERLCView",
     "LogView",
     "TodoView",
+    "MapView",
     "AutomaticShifts",
     "ShiftReports",
     "Punishments",
@@ -40,6 +41,7 @@ PREFERENCE_DEFAULTS = {
     "ERLCView": True,
     "LogView": True,
     "TodoView": True,
+    "MapView": True,
     "AutomaticShifts": False,
     "ShiftReports": False,
     "Punishments": False,
@@ -188,6 +190,7 @@ class Preferences(BaseModel):
     ERLCView: bool = True
     LogView: bool = True
     TodoView: bool = True
+    MapView: bool = True
     AutomaticShifts: bool = False
     ShiftReports: bool = False
     Punishments: bool = False

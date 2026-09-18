@@ -64,6 +64,9 @@ BASE_CONFIGURATION: dict[str, Any] = {
         # The default is a placeholder until a live session is measured.
         "sniper_distance": 250,
         "sniper_repeats": 2,
+        # Map units a player can cross between two ticks without a teleport
+        # explaining it. Another placeholder until calibration is run.
+        "teleport_distance": 400,
         # Records observed movement and kill distances so the two numbers above
         # can be set from real data rather than guessed.
         "calibration": False,

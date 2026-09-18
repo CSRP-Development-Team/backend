@@ -1423,3 +1423,149 @@ async def test_position_sample_exactly_at_the_skew_limit_still_counts(client, se
 
     assert scanner.kill_distance(guild, "1", "2", 1000 + scanner.POSITION_SKEW) == 900.0
     assert scanner.kill_distance(guild, "1", "2", 1000 + scanner.POSITION_SKEW + 1) is None
+
+
+async def _arm_map(teleport_distance=400):
+    from app.core import db
+    from app.services import settings as settings_service
+
+    await db.settings_col().update_one(
+        {"_id": int(GUILD)},
+        {
+            "$set": {
+                "ERLC.rdm_panel_managed": True,
+                "ERLC.rdm_threshold": 99,
+                "ERLC.sniper_distance": 0,
+                "ERLC.teleport_distance": teleport_distance,
+            }
+        },
+        upsert=True,
+    )
+    settings_service.forget(GUILD)
+
+
+async def test_an_unexplained_jump_flags_the_player(client, session_token):
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import scanner
+
+    await _arm_map(teleport_distance=400)
+
+    here = _snapshot()
+    here[1]["Players"] = [_player("1", 0.0, 0.0, "Bad")]
+
+    # 1000 map units in one tick, with nothing in the command log to explain it.
+    there = _snapshot()
+    there[1]["Players"] = [_player("1", 1000.0, 0.0, "Bad")]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    flags = scanner.flags_for(GUILD)
+    assert "1" in flags
+    assert flags["1"]["moved"] == 1000
+
+
+async def test_a_jump_explained_by_a_teleport_is_not_flagged(client, session_token):
+    """`:to` on that player is exactly what a legitimate jump looks like."""
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import scanner
+
+    await _arm_map(teleport_distance=400)
+    now = int(time.time())
+
+    here = _snapshot()
+    here[1]["Players"] = [_player("1", 0.0, 0.0, "Bad")]
+
+    there = _snapshot()
+    there[1]["Players"] = [_player("1", 1000.0, 0.0, "Bad")]
+    there[1]["CommandLogs"] = [
+        {"Player": "Mod:7", "Command": ":to Bad1", "Timestamp": now}
+    ]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    assert scanner.flags_for(GUILD) == {}
+
+
+async def test_a_player_who_just_joined_is_not_flagged(client, session_token):
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import scanner
+
+    await _arm_map(teleport_distance=400)
+    now = int(time.time())
+
+    here = _snapshot()
+    here[1]["Players"] = [_player("1", 0.0, 0.0, "Bad")]
+
+    there = _snapshot()
+    there[1]["Players"] = [_player("1", 1000.0, 0.0, "Bad")]
+    there[1]["JoinLogs"] = [{"Player": "Bad1:1", "Join": True, "Timestamp": now}]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    assert scanner.flags_for(GUILD) == {}
+
+
+async def test_ordinary_driving_is_not_flagged(client, session_token):
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import scanner
+
+    await _arm_map(teleport_distance=400)
+
+    here = _snapshot()
+    here[1]["Players"] = [_player("1", 0.0, 0.0, "Bad")]
+    there = _snapshot()
+    there[1]["Players"] = [_player("1", 120.0, 60.0, "Bad")]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    assert scanner.flags_for(GUILD) == {}
+
+
+async def test_a_flag_expires(client, session_token):
+    import time
+
+    from app.services import scanner
+
+    guild = scanner.state(GUILD)
+    guild.flags["1"] = {"until": int(time.time()) - 1, "moved": 900, "reason": "old"}
+
+    assert scanner.flags_for(GUILD) == {}
+
+
+async def test_positions_endpoint_drops_players_with_no_location(client, auth_headers):
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+
+    await db.server_keys_col().insert_one({"_id": int(GUILD), "key": "server-key"})
+
+    body = _snapshot()[1]
+    body["Players"] = [
+        _player("1", -120.5, 40.25, "Bad"),
+        {"Player": "Ghost:2", "Team": "Civilian", "Permission": "Normal"},
+    ]
+
+    with discord_stubs():
+        with patch("app.services.prc.snapshot", AsyncMock(return_value=(200, body))):
+            response = await client.get(f"/{GUILD}/GetERLCPositions", headers=auth_headers)
+
+    players = response.json()["Players"]
+
+    assert [entry["ID"] for entry in players] == ["1"]
+    assert players[0]["X"] == -120.5
+    assert players[0]["Z"] == 40.25
+    assert players[0]["Flagged"] is False

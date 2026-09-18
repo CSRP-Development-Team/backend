@@ -157,7 +157,10 @@ when they are not. It exists separately from the bot's five minute
 take five minutes to notice. It detects rejoins after a kick, RDM bursts and
 long range kills, and it warms the same snapshot cache the panel's own reads
 use. A guild is only scanned when `ERLC.kick_timer.panel_managed`,
-`ERLC.rdm_panel_managed` or `ERLC.calibration` is on and a server key exists.
+`ERLC.rdm_panel_managed` or `ERLC.calibration` is on, a server key exists, or
+staff currently have the panel open, which is what the live map is drawn from.
+`GetERLCPositions` also starts a guild's scan on demand so the map is not blank
+while discovery catches up.
 
 Both of those settings gate the equivalent handler in the bot off, so one event
 raises one incident. The incident is mirrored into Discord through the bot's
@@ -210,6 +213,7 @@ is serialised per guild at one request per five seconds.
 | Files | `/FileProxy/Upload`, `/FileProxy/{name}` |
 | To Do | `/{guild}/GetTodo`, `/{guild}/ResolveTodo/{id}`, `/Internal/{guild}/ResolveTodo/{id}` |
 | Calibration | `/{guild}/GetCalibration` |
+| Map | `/{guild}/GetERLCPositions` |
 | Realtime | `/sse/{guild}` |
 | Webhooks | `/webhook/prc/{token}` |
 

@@ -30,7 +30,7 @@ ACTIVE_TICK = 15.0
 IDLE_TICK = 30.0
 
 # How often the set of guilds worth scanning is rebuilt.
-DISCOVERY_TICK = 120.0
+DISCOVERY_TICK = 60.0
 
 # A rate limited or offline server backs off rather than hammering.
 PENALTY_TICK = 60.0
@@ -50,6 +50,14 @@ POSITION_SAMPLES = 6
 # How long a sniper hit counts toward the repeat threshold.
 SNIPER_MEMORY = 600
 
+# Commands that legitimately move somebody. A jump explained by one of these
+# inside the lookback is not suspicious.
+TELEPORT_COMMANDS = (":to", ":tp", ":bring", ":load", ":respawn", ":jail", ":unjail")
+TELEPORT_LOOKBACK = 30
+
+# How long a flagged player keeps flashing on the map.
+FLAG_DURATION = 60
+
 CALIBRATION_RETENTION_HOURS = 48
 
 
@@ -64,6 +72,9 @@ class GuildState:
         self.primed: bool = False
         self.positions: list[tuple[int, dict[str, tuple[float, float]]]] = []
         self.sniper_hits: dict[str, list[int]] = {}
+        self.recent_commands: list[dict] = []
+        self.recent_joins: dict[str, int] = {}
+        self.flags: dict[str, dict] = {}
 
 
 _states: dict[str, GuildState] = {}
@@ -101,18 +112,44 @@ def rdm_settings(stored: dict) -> dict:
         "window": max(5, integer(erlc_settings.get("rdm_window"), 20)),
         "sniper_distance": max(0, integer(erlc_settings.get("sniper_distance"), 250)),
         "sniper_repeats": max(1, integer(erlc_settings.get("sniper_repeats"), 2)),
+        "teleport_distance": max(0, integer(erlc_settings.get("teleport_distance"), 400)),
         "calibration": erlc_settings.get("calibration") is True,
     }
 
 
-def wanted(stored: dict) -> bool:
-    """Whether this guild has anything the scanner needs to watch."""
+def wanted(stored: dict, guild_id: str = "") -> bool:
+    """Whether this guild has anything the scanner needs to watch.
+
+    Staff having the panel open counts: the live map is drawn from these ticks,
+    so it has to be running while somebody is looking at it.
+    """
     rejoin = rejoin_settings(stored)
     if rejoin["enabled"] and rejoin["panel_managed"]:
         return True
 
     rdm = rdm_settings(stored)
-    return rdm["enabled"] or rdm["calibration"]
+    if rdm["enabled"] or rdm["calibration"]:
+        return True
+
+    return bool(guild_id) and broker.listeners(guild_id) > 0
+
+
+def flags_for(guild_id: str) -> dict[str, dict]:
+    """Movement flags this guild currently holds, if it is being scanned."""
+    guild = _states.get(str(guild_id))
+    if guild is None:
+        return {}
+
+    moment = int(time.time())
+    return {
+        user_id: value
+        for user_id, value in guild.flags.items()
+        if value["until"] > moment
+    }
+
+
+def scanning(guild_id: str) -> bool:
+    return str(guild_id) in _tasks
 
 
 def _targets(command: str) -> list[str]:
@@ -196,7 +233,7 @@ async def note_rejoins(guild_id: str, guild: GuildState, rows: list[dict], confi
 # --- positions and distance -------------------------------------------------
 
 
-def sample_positions(guild: GuildState, rows: list[dict], moment: int) -> list[float]:
+def sample_positions(guild: GuildState, rows: list[dict], moment: int) -> dict[str, float]:
     """Record where everyone is, returning how far each player moved.
 
     Distances are in map units, where the official 3121 pixel map spans the
@@ -211,14 +248,14 @@ def sample_positions(guild: GuildState, rows: list[dict], moment: int) -> list[f
             continue
         current[parsed["ID"]] = (location["X"], location["Z"])
 
-    moved: list[float] = []
+    moved: dict[str, float] = {}
     if guild.positions:
         _, previous = guild.positions[-1]
         for user_id, (x, z) in current.items():
             before = previous.get(user_id)
             if before is None:
                 continue
-            moved.append(math.hypot(x - before[0], z - before[1]))
+            moved[user_id] = math.hypot(x - before[0], z - before[1])
 
     guild.positions.append((moment, current))
     del guild.positions[:-POSITION_SAMPLES]
@@ -385,6 +422,99 @@ async def note_snipers(guild_id: str, guild: GuildState, kills: list[dict], conf
     return raised
 
 
+# --- suspicious movement ----------------------------------------------------
+
+
+def remember_commands(guild: GuildState, rows: list[dict], moment: int) -> None:
+    """Keep a short window of commands so a jump can be explained."""
+    for entry in rows:
+        command = text(entry.get("Command")).lower()
+        if not command.startswith(TELEPORT_COMMANDS):
+            continue
+
+        issuer, issuer_id = erlc.split_player(entry.get("Player"))
+        guild.recent_commands.append(
+            {
+                "at": integer(entry.get("Timestamp")),
+                "command": command,
+                "issuer": issuer.lower(),
+                "issuer_id": issuer_id,
+            }
+        )
+
+    cutoff = moment - TELEPORT_LOOKBACK
+    guild.recent_commands = [
+        entry for entry in guild.recent_commands if entry["at"] >= cutoff
+    ][-200:]
+
+
+def remember_joins(guild: GuildState, rows: list[dict], moment: int) -> None:
+    """A player who just spawned in has not teleported anywhere."""
+    for entry in rows:
+        if entry.get("Join") is not True:
+            continue
+        _, user_id = erlc.split_player(entry.get("Player"))
+        if user_id:
+            guild.recent_joins[user_id] = integer(entry.get("Timestamp"))
+
+    cutoff = moment - TELEPORT_LOOKBACK
+    guild.recent_joins = {
+        user_id: stamp for user_id, stamp in guild.recent_joins.items() if stamp >= cutoff
+    }
+
+
+def explained(guild: GuildState, name: str, user_id: str, moment: int) -> bool:
+    """Whether something in the last window accounts for a player moving far.
+
+    A command counts if this player ran it or if they are named in it, which is
+    what `:to them` and `:bring them` look like from the log's point of view.
+    """
+    if moment - guild.recent_joins.get(user_id, 0) <= TELEPORT_LOOKBACK:
+        return True
+
+    lowered = name.lower()
+    for entry in guild.recent_commands:
+        if moment - entry["at"] > TELEPORT_LOOKBACK:
+            continue
+        if entry["issuer"] == lowered or entry["issuer_id"] == user_id:
+            return True
+        if lowered and lowered in entry["command"]:
+            return True
+
+    return False
+
+
+def flag_movement(
+    guild: GuildState,
+    players: list[dict],
+    distances: dict[str, float],
+    threshold: int,
+    moment: int,
+) -> None:
+    """Mark players whose jump nothing explains, and expire old marks."""
+    if threshold <= 0:
+        return
+
+    for entry in players:
+        parsed = erlc.player_entry(entry)
+        user_id = parsed["ID"]
+        moved = distances.get(user_id)
+
+        if moved is None or moved <= threshold:
+            continue
+        if explained(guild, parsed["Name"], user_id, moment):
+            continue
+
+        guild.flags[user_id] = {
+            "until": moment + FLAG_DURATION,
+            "moved": int(moved),
+            "reason": f"Moved {int(moved)} map units in one tick with no teleport command.",
+        }
+
+    for user_id in [key for key, value in guild.flags.items() if value["until"] <= moment]:
+        guild.flags.pop(user_id, None)
+
+
 # --- calibration ------------------------------------------------------------
 
 
@@ -413,7 +543,7 @@ async def record_calibration(guild_id: str, kind: str, values: list[float]) -> N
 async def tick(guild_id: str) -> float:
     """One pass. Returns how long to wait before the next one."""
     stored = await settings_service.load(guild_id)
-    if not wanted(stored):
+    if not wanted(stored, guild_id):
         return DISCOVERY_TICK
 
     status, body = await prc.snapshot(guild_id, force=True)
@@ -431,7 +561,11 @@ async def tick(guild_id: str) -> float:
     joins = erlc.rows(body, "JoinLogs")
     kills = erlc.rows(body, "KillLogs")
 
-    moved = sample_positions(guild, erlc.rows(body, "Players"), moment)
+    players = erlc.rows(body, "Players")
+    moved = sample_positions(guild, players, moment)
+
+    remember_commands(guild, commands, moment)
+    remember_joins(guild, joins, moment)
 
     if not guild.primed:
         # First pass only records where the logs are. Without this every kick,
@@ -447,6 +581,8 @@ async def tick(guild_id: str) -> float:
         note_kicks(guild, commands, rejoin["window"])
         await note_rejoins(guild_id, guild, joins, rejoin)
 
+    flag_movement(guild, players, moved, rdm["teleport_distance"], moment)
+
     fresh = fresh_kills(guild, kills)
 
     if rdm["enabled"] and fresh:
@@ -454,7 +590,7 @@ async def tick(guild_id: str) -> float:
         await note_snipers(guild_id, guild, fresh, rdm)
 
     if rdm["calibration"]:
-        await record_calibration(guild_id, "movement", moved)
+        await record_calibration(guild_id, "movement", list(moved.values()))
         await record_calibration(
             guild_id,
             "kill_distance",
@@ -497,10 +633,32 @@ async def discover() -> set[str]:
     for document in keyed:
         guild_id = str(document.get("_id"))
         stored = await settings_service.load(guild_id)
-        if wanted(stored):
+        if wanted(stored, guild_id):
             found.add(guild_id)
 
     return found
+
+
+async def ensure(guild_id: str) -> bool:
+    """Start scanning this guild now rather than waiting for discovery.
+
+    Called when staff open something that reads live positions, so the map is
+    not blank for up to a minute after the panel loads.
+    """
+    guild_id = str(guild_id)
+    if guild_id in _tasks:
+        return True
+
+    if not await prc.server_key(guild_id):
+        return False
+
+    stored = await settings_service.load(guild_id)
+    if not wanted(stored, guild_id):
+        return False
+
+    _tasks[guild_id] = asyncio.ensure_future(_loop(guild_id))
+    logger.info("scanner started on demand for guild %s", guild_id)
+    return True
 
 
 def _sync(found: set[str]) -> None:
@@ -551,3 +709,5 @@ async def stop() -> None:
 def reset_state() -> None:
     """Test hook."""
     _states.clear()
+    for guild_id in list(_tasks):
+        _tasks.pop(guild_id).cancel()
