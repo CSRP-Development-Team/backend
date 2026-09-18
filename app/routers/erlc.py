@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
 from app.core.auth import Guild, MaybeGuild, StaffGuild
-from app.core.util import integer, text
+from app.core.util import text
 from app.services import erlc, prc
 from app.services.erlc import ErlcUnavailable
 
@@ -61,13 +61,10 @@ async def preview_server_key(context: StaffGuild, body: dict):
         message = text(info.get("message")) or "That key did not work. Check it was copied in full."
         return JSONResponse({"message": message}, status_code=400)
 
-    queue_status, queue = await prc.request("GET", "/server/queue", context.guild_id, key=key)
+    queue = info.get("Queue")
+    queue = queue if isinstance(queue, list) else []
 
-    return {
-        **info,
-        "Queue": queue if queue_status == 200 and isinstance(queue, list) else [],
-        "QueueCount": len(queue) if isinstance(queue, list) else 0,
-    }
+    return {**info, "Queue": queue, "QueueCount": len(queue)}
 
 
 @router.post("/{guild_id}/SetERLCServerKey")
@@ -125,15 +122,17 @@ async def erlc_players(context: Guild):
 
     players = []
     for entry in entries:
-        name, user_id = erlc.split_player(entry.get("Player"))
+        parsed = erlc.player_entry(entry)
         players.append(
             {
                 "Player": text(entry.get("Player")),
-                "PlayerName": name,
-                "UserID": user_id,
-                "Team": text(entry.get("Team"), "Civilian"),
-                "Permission": text(entry.get("Permission"), "Normal"),
-                "Callsign": text(entry.get("Callsign")),
+                "PlayerName": parsed["Name"],
+                "UserID": parsed["ID"],
+                "Team": parsed["Team"],
+                "Permission": parsed["Permission"],
+                "Callsign": parsed["Callsign"],
+                "WantedStars": parsed["WantedStars"],
+                "Location": parsed["Location"],
             }
         )
 
@@ -161,6 +160,45 @@ async def erlc_vehicles(context: Guild):
     except ErlcUnavailable as error:
         return _unavailable(error)
     return {"Vehicles": snapshot["Vehicles"]}
+
+
+@router.get("/{guild_id}/GetCalibration")
+async def calibration(context: StaffGuild) -> dict:
+    """Observed distances, so the sniper threshold can be set from real data.
+
+    `movement` is how far a player travelled between two ticks, `kill_distance`
+    is how far apart a killer and their victim were. Percentiles matter more
+    than the extremes: a sniper threshold wants to sit above almost every
+    ordinary kill, not above the single furthest one ever seen.
+    """
+    summary = {}
+
+    for kind in ("movement", "kill_distance"):
+        rows = await (
+            db.calibration_col()
+            .find({"guild_id": context.guild_id, "kind": kind}, {"value": 1})
+            .to_list(length=20000)
+        )
+        values = sorted(float(row.get("value") or 0) for row in rows)
+
+        if not values:
+            summary[kind] = {"samples": 0}
+            continue
+
+        def at(fraction: float) -> float:
+            index = min(len(values) - 1, int(len(values) * fraction))
+            return round(values[index], 1)
+
+        summary[kind] = {
+            "samples": len(values),
+            "p50": at(0.50),
+            "p90": at(0.90),
+            "p95": at(0.95),
+            "p99": at(0.99),
+            "max": round(values[-1], 1),
+        }
+
+    return summary
 
 
 # --- log feeds --------------------------------------------------------------

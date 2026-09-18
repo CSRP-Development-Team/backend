@@ -203,6 +203,14 @@ def uploads_col() -> AsyncIOMotorCollection:
     return panel("panel_uploads")
 
 
+def todo_col() -> AsyncIOMotorCollection:
+    return panel("panel_todo")
+
+
+def calibration_col() -> AsyncIOMotorCollection:
+    return panel("panel_calibration")
+
+
 INDEXES: list[tuple[str, str, list[tuple[str, Any]], dict[str, Any]]] = [
     (config.PANEL_DB_NAME, "panel_sessions", [("token", 1)], {"unique": True}),
     (config.PANEL_DB_NAME, "panel_sessions", [("expires_at", 1)], {"expireAfterSeconds": 0}),
@@ -216,6 +224,12 @@ INDEXES: list[tuple[str, str, list[tuple[str, Any]], dict[str, Any]]] = [
     (config.PANEL_DB_NAME, "panel_application_responses", [("applicationID", 1)], {}),
     (config.PANEL_DB_NAME, "panel_session_history", [("guild_id", 1), ("started_at", -1)], {}),
     (config.PANEL_DB_NAME, "panel_webhook_tokens", [("token", 1)], {"unique": True}),
+    (config.PANEL_DB_NAME, "panel_todo", [("guild_id", 1), ("status", 1), ("created_at", -1)], {}),
+    (config.PANEL_DB_NAME, "panel_todo", [("status", 1), ("deadline_at", 1)], {}),
+    (config.PANEL_DB_NAME, "panel_todo", [("guild_id", 1), ("kind", 1), ("dedupe", 1)], {}),
+    (config.PANEL_DB_NAME, "panel_todo", [("expires_at", 1)], {"expireAfterSeconds": 0}),
+    (config.PANEL_DB_NAME, "panel_calibration", [("guild_id", 1), ("kind", 1)], {}),
+    (config.PANEL_DB_NAME, "panel_calibration", [("expires_at", 1)], {"expireAfterSeconds": 0}),
 ]
 
 

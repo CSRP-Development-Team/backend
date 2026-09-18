@@ -125,7 +125,7 @@ affected section, so payloads stay small.
 Actions: `createModeration`, `updateModeration`, `deleteModeration`,
 `startShift`, `endShift`, `toggleBreak`, `voidShift`, `newPriority`,
 `priorityUpdated`, `priorityDeleted`, `newStaffRequest`,
-`newAssistanceRequest`, `globalMessage`.
+`newAssistanceRequest`, `globalMessage`, `todoRaised`, `todoResolved`.
 
 Frames come from our own mutations and from the bot, which pushes to:
 
@@ -140,6 +140,30 @@ Frames come from our own mutations and from the bot, which pushes to:
 | `POST /Internal/{guild}/TriggerReminder` | `Authorization` | `reminderTriggered` |
 | `POST /Internal/{guild}/Notify` | either | any action by name |
 | `POST /Internal/Notifications` | either | creates a panel notification |
+
+## Background work
+
+Two loops start from the app lifespan.
+
+`services/scheduler.py` answers To Do items whose deadline has passed, using
+the item's default action. That has to happen with no browser open, so it
+cannot live in the frontend. Each item is claimed with a conditional update, so
+several workers are safe.
+
+`services/scanner.py` polls the live ER:LC server, one task per guild that has
+a live feature switched on, every 15 seconds while staff are connected and 30
+when they are not. It exists separately from the bot's five minute
+`iterate_prc_logs` because a two minute decision timer is meaningless if it can
+take five minutes to notice. It detects rejoins after a kick, RDM bursts and
+long range kills, and it warms the same snapshot cache the panel's own reads
+use. A guild is only scanned when `ERLC.kick_timer.panel_managed`,
+`ERLC.rdm_panel_managed` or `ERLC.calibration` is on and a server key exists.
+
+Both of those settings gate the equivalent handler in the bot off, so one event
+raises one incident. The incident is mirrored into Discord through the bot's
+`/send_panel_alert`, and its buttons answer it back through
+`POST /Internal/{guild}/ResolveTodo/{id}`, which is the same claim and command
+path the panel uses.
 
 ## Public routes
 
@@ -167,17 +191,25 @@ reaches them from public pages:
 | Permissions | `/{guild}/permissions/me`, `/permissions/catalogue`, `/{guild}/permissions` (GET, PATCH) |
 | Settings | `/{guild}/GetServerSettings`, `/SaveServerSettings`, documentation types, priority settings, punishment types, `/verification/message`, `/GenerateWebhookToken` |
 | ER:LC | `/{guild}/GetGroupedERLCData`, `/GetERLCServerInformation`, `/SetERLCServerKey`, `/GetERLCDiscordLink`, `/GetERLCPlayers`, `/GetERLCBans`, `/GetERLC{Kill,Command,Mod,Join}Logs`, `/GetVehicleRestrictions` |
+
+Every ER:LC read comes from one flagged `GET /v2/server` call cached in
+`services/prc.py`, so a panel refresh costs a single upstream request rather
+than one per section. Bans are the exception and stay on the v1 route. Rate
+limit headers park a bucket on a 429 instead of retrying, and `/server/command`
+is serialised per guild at one request per five seconds.
 | Moderations | `/{guild}/GetModerations`, `/GetMyModerations`, `/CreateModeration`, `/UpdatePunishment`, `/DeletePunishment`, `/GetModeratorActivityInfo/{id}` |
 | Shifts | `/{guild}/GetServerShifts`, `/GetActiveShifts`, `/CheckUserActiveShift`, `/{user}/GetUserShifts`, `/StartShift`, `/EndShift`, `/ToggleBreak`, `/AddTime/{id}`, `/RemoveTime/{id}`, `/ForceStartShift/{user}`, `/ForceEndShift/{id}`, `/VoidShift/{id}`, `/{user}/AdminToggleBreak`, snapshots |
 | Infractions | `/{guild}/Infractions`, `/Infractions/{id}` (GET, PATCH, DELETE), `/Revoke`, `/CreateInfraction`, `/{user}/Infractions`, `/InfractionWavePremortem`, `/StartInfractionWave` |
 | Presets | `/{guild}/GetServerPunishmentPresets`, `/SetServerPunishmentPreset`, `/EditServerPunishmentPreset`, `/DeleteServerPunishmentPreset` |
-| Panel | `/{guild}/GetActivePriorities`, `/CreatePriority`, `/{id}/UpdatePriority`, `/{id}/AddPriorityComment`, `/GetActiveStaffRequests`, `/AckStaffRequest/{id}`, `/GlobalMessage`, `/GetPanelCommands`, `/LogPanelCommand`, 12 player commands, `/UnbanERLCPlayer/{ids}` |
+| Panel | `/{guild}/GetActivePriorities`, `/CreatePriority`, `/{id}/UpdatePriority`, `/{id}/AddPriorityComment`, `/GetActiveStaffRequests`, `/AckStaffRequest/{id}`, `/GetTodo`, `/ResolveTodo/{id}`, `/GlobalMessage`, `/GetPanelCommands`, `/LogPanelCommand`, 12 player commands, `/UnbanERLCPlayer/{ids}` |
 | Sessions | `/{guild}/GetActiveSession`, `/CreateSessionVote`, `/StartSession`, `/EndSession`, `/GetSessionHistory`, `/SessionHistory/{id}` |
 | LOA | `/{guild}/GetServerLOAs`, `/GetUserLOAs`, `/StartUserLOA`, `/{user}/ForceStartLOA`, `/{id}/AcceptLOA`, `/DenyLOA`, `/ForceEndLOA`, `/EndUserLOA`, `/EndMyLOA/{id}`, `/{id}/DeleteUserLOA` |
 | Applications | `/{guild}/GetAllApplications`, `/CreateApplication`, `/{id}/GetApplication`, `/SaveApplication`, `/DeleteApplication`, `/GetAllResponses`, `/GetUserApplications`, `/SubmitResponse`, `/ApproveApplication`, `/DenyApplication`, `/AddComment`, `/DeleteResponse`, `/UnstageAllResponses` |
 | Analytics | `/{guild}/GetAnalytics`, `/GetGuildAuditLogs` |
 | Mass actions | `/{guild}/GetHistoricLogs`, `/GetPremortem`, `/RollbackCommands`, `/GetRollbackProgress` |
 | Files | `/FileProxy/Upload`, `/FileProxy/{name}` |
+| To Do | `/{guild}/GetTodo`, `/{guild}/ResolveTodo/{id}`, `/Internal/{guild}/ResolveTodo/{id}` |
+| Calibration | `/{guild}/GetCalibration` |
 | Realtime | `/sse/{guild}` |
 | Webhooks | `/webhook/prc/{token}` |
 
@@ -197,7 +229,7 @@ prefixed `panel_`: `panel_sessions`, `panel_oauth_states`, `panel_preferences`,
 `panel_staff_requests`, `panel_commands`, `panel_applications`,
 `panel_application_responses`, `panel_affiliates`, `panel_punishment_presets`,
 `panel_shift_snapshots`, `panel_session_history`, `panel_webhook_tokens`,
-`panel_rollbacks`, `panel_uploads`.
+`panel_rollbacks`, `panel_uploads`, `panel_todo`, `panel_calibration`.
 
 ## Degradation
 

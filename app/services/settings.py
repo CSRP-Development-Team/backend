@@ -57,8 +57,28 @@ BASE_CONFIGURATION: dict[str, Any] = {
         "rdm_channel": None,
         "rdm_threshold": 4,
         "rdm_window": 20,
+        # Hands RDM detection to the panel's To Do queue and gates the bot's
+        # own alert off, so one burst raises one incident.
+        "rdm_panel_managed": False,
+        # Map units between killer and victim that only a sniper could cross.
+        # The default is a placeholder until a live session is measured.
+        "sniper_distance": 250,
+        "sniper_repeats": 2,
+        # Records observed movement and kill distances so the two numbers above
+        # can be set from real data rather than guessed.
+        "calibration": False,
         "automatic_shifts": {"enabled": False, "shift_type": None},
         "vehicle_restrictions": {"enabled": False, "cars": []},
+        # Punishes a kicked player who comes straight back. `panel_managed`
+        # hands the decision to the panel's To Do queue, and gates the bot's
+        # own handler off so only one of us acts.
+        "kick_timer": {
+            "enabled": False,
+            "time": 1800,
+            "punishment": "ban",
+            "panel_managed": False,
+            "decision_seconds": 120,
+        },
     },
     "sessions": {},
     "verification": {},

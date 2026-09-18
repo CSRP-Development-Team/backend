@@ -8,7 +8,7 @@ from app.core.audit import record
 from app.core.auth import Guild
 from app.core.events import broker
 from app.core.util import integer, new_id, now, text
-from app.services import botipc, discord, erlc, prc, settings as settings_service
+from app.services import botipc, discord, erlc, prc, settings as settings_service, todo
 from app.services.panel_actions import end_shift, start_shift, toggle_break
 from app.services.shifts import active_shift
 
@@ -196,6 +196,7 @@ async def update_priority(context: Guild, priority_id: str = Path(), body: dict 
     patch = {
         "status": status,
         "reviewed_by": context.discord_id,
+        "reviewed_by_name": context.username,
         "reviewed_at": now(),
         "priority_time": integer(body.get("priority_time")),
         "priority_message": text(body.get("priority_message")),
@@ -299,6 +300,24 @@ async def ack_staff_request(context: Guild, request_id: str = Path()):
     if not result.matched_count:
         return JSONResponse({"message": "That request no longer exists."}, status_code=404)
 
+    # Names live alongside the ids so the To Do panel can say who answered.
+    await db.staff_requests_col().update_one(
+        {
+            "_id": request_id,
+            "guild_id": context.guild_id,
+            "acked_by.id": {"$ne": context.discord_id},
+        },
+        {
+            "$push": {
+                "acked_by": {
+                    "id": context.discord_id,
+                    "username": context.username,
+                    "at": now(),
+                }
+            }
+        },
+    )
+
     broker.publish(context.guild_id, "newStaffRequest", {"id": request_id})
     return {"ok": True}
 
@@ -331,6 +350,54 @@ async def request_assistance(context: Guild, body: dict = Body(default_factory=d
 
     broker.publish(context.guild_id, "newAssistanceRequest", {"id": document["_id"]})
     return {"ok": True, "id": document["_id"]}
+
+
+# --- to do ------------------------------------------------------------------
+
+
+# What each answer needs, by level or by granted key. The command behind it
+# lives in `services/todo.py`, which Discord's buttons reach too.
+TODO_ACTIONS: dict[str, tuple[int, str]] = {
+    "dismiss": (permissions.MODERATOR, "panel.todo.resolve"),
+    "complete": (permissions.MODERATOR, "panel.todo.resolve"),
+    "kick": (permissions.MODERATOR, "panel.player.kick"),
+    "ban": (permissions.ADMINISTRATOR, "panel.player.ban"),
+}
+
+
+@router.get("/{guild_id}/GetTodo")
+async def get_todo(context: Guild) -> dict:
+    context.require(permissions.MODERATOR, "panel.todo.view")
+    return await todo.feed(context.guild_id)
+
+
+@router.post("/{guild_id}/ResolveTodo/{item_id}")
+async def resolve_todo(context: Guild, item_id: str = Path(), body: dict = Body(default_factory=dict)):
+    """Answer one raised item from the panel."""
+    action = text(body.get("action"))
+    entry = TODO_ACTIONS.get(action)
+    if not entry:
+        return JSONResponse({"message": "Unknown action."}, status_code=400)
+
+    level, key = entry
+    context.require(level, key)
+
+    status, message = await todo.answer(
+        context.guild_id,
+        item_id,
+        action,
+        by_id=context.discord_id,
+        by_username=context.username,
+    )
+    if status != 200:
+        return JSONResponse({"message": message}, status_code=status)
+
+    await record(
+        context.guild_id, context.discord_id, context.username, context.level,
+        f"Answered a to do item with {action}", "/panel", {"id": item_id},
+    )
+
+    return {"ok": True}
 
 
 # --- announcements ----------------------------------------------------------
@@ -460,11 +527,13 @@ async def unban_players(context: Guild, targets: str = Path()):
     if not ids:
         return JSONResponse({"message": "Pick at least one banned player."}, status_code=400)
 
-    for user_id in ids:
-        status, body = await prc.run_command(context.guild_id, f":unban {user_id}")
-        if status != 200:
-            message = text(body.get("message")) or "That action failed."
-            return JSONResponse({"message": message}, status_code=429 if status == 429 else 400)
+    # `:unban` takes a comma separated list, so this is one command rather than
+    # one per player. At one command per five seconds, looping would run well
+    # past the frontend's request timeout.
+    status, body = await prc.run_command(context.guild_id, f":unban {','.join(ids)}")
+    if status != 200:
+        message = text(body.get("message")) or "That action failed."
+        return JSONResponse({"message": message}, status_code=429 if status == 429 else 400)
 
     await record(
         context.guild_id, context.discord_id, context.username, context.level,

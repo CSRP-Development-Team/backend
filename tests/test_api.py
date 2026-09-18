@@ -535,21 +535,32 @@ async def test_erlc_grouped_splits_player_strings(client, auth_headers):
         "TeamBalance": True,
     }
 
+    # One flagged `/server` call now carries every section.
+    server = {
+        **server,
+        "Players": [
+            {
+                "Player": "Bob:99",
+                "Team": "Police",
+                "Permission": "Normal",
+                "WantedStars": 2,
+                "Location": {
+                    "LocationX": -120.5,
+                    "LocationZ": 40.25,
+                    "PostalCode": "412",
+                    "StreetName": "Postal Road",
+                    "BuildingNumber": "7",
+                },
+            }
+        ],
+        "JoinLogs": [{"Player": "Bob:99", "Join": True, "Timestamp": 10}],
+        "Vehicles": [],
+        "Queue": [7],
+    }
+
     with discord_stubs():
-        with patch("app.services.prc.server_status", AsyncMock(return_value=(200, server))):
-            with patch(
-                "app.services.prc.players",
-                AsyncMock(return_value=(200, [{"Player": "Bob:99", "Team": "Police", "Permission": "Normal"}])),
-            ):
-                with patch(
-                    "app.services.prc.join_logs",
-                    AsyncMock(return_value=(200, [{"Player": "Bob:99", "Join": True, "Timestamp": 10}])),
-                ):
-                    with patch("app.services.prc.vehicles", AsyncMock(return_value=(200, []))):
-                        with patch("app.services.prc.queue", AsyncMock(return_value=(200, [7]))):
-                            response = await client.get(
-                                f"/{GUILD}/GetGroupedERLCData", headers=auth_headers
-                            )
+        with patch("app.services.prc.snapshot", AsyncMock(return_value=(200, server))):
+            response = await client.get(f"/{GUILD}/GetGroupedERLCData", headers=auth_headers)
 
     body = response.json()
     assert body["Players"][0] == {
@@ -558,6 +569,14 @@ async def test_erlc_grouped_splits_player_strings(client, auth_headers):
         "Team": "Police",
         "Permission": "Normal",
         "Callsign": "",
+        "WantedStars": 2,
+        "Location": {
+            "X": -120.5,
+            "Z": 40.25,
+            "Postal": "412",
+            "Street": "Postal Road",
+            "Building": "7",
+        },
     }
     assert body["JoinLogs"][0]["ID"] == "99"
     assert body["QueueCount"] == 1
@@ -697,13 +716,9 @@ async def test_live_data_is_public_when_the_overview_is_enabled(client, auth_hea
         )
 
         erlc_service._grouped.clear()
-        with patch("app.services.prc.server_status", AsyncMock(return_value=(200, server))):
-            with patch("app.services.prc.players", AsyncMock(return_value=(200, []))):
-                with patch("app.services.prc.join_logs", AsyncMock(return_value=(200, []))):
-                    with patch("app.services.prc.vehicles", AsyncMock(return_value=(200, []))):
-                        with patch("app.services.prc.queue", AsyncMock(return_value=(200, []))):
-                            # No Authorization header at all.
-                            response = await client.get(f"/{GUILD}/GetGroupedERLCData")
+        with patch("app.services.prc.snapshot", AsyncMock(return_value=(200, server))):
+            # No Authorization header at all.
+            response = await client.get(f"/{GUILD}/GetGroupedERLCData")
 
     assert response.status_code == 200
     assert response.json()["Name"] == "Public ER:LC"
@@ -790,3 +805,621 @@ async def test_bot_guild_list_is_cached_and_survives_rate_limits(client):
     discord_service._bot_guilds.set("all", [GUILD], ttl=-1)
     with patch("app.services.discord._get", AsyncMock(return_value=None)):
         assert await discord_service.get_bot_guild_ids() == [GUILD]
+
+
+async def test_todo_feed_moves_answered_staff_calls_to_done(client, auth_headers):
+    """A staff call sits in `open` until someone answers, then names them."""
+    with discord_stubs():
+        created = await client.post(
+            f"/{GUILD}/RequestAssistance", headers=auth_headers, json={"reason": "Need backup"}
+        )
+        assert created.status_code == 200
+        request_id = created.json()["id"]
+
+        before = await client.get(f"/{GUILD}/GetTodo", headers=auth_headers)
+        assert [entry["id"] for entry in before.json()["open"]] == [request_id]
+        assert before.json()["done"] == []
+
+        acked = await client.post(
+            f"/{GUILD}/AckStaffRequest/{request_id}", headers=auth_headers
+        )
+        assert acked.status_code == 200
+
+        after = await client.get(f"/{GUILD}/GetTodo", headers=auth_headers)
+
+    body = after.json()
+    assert body["open"] == []
+    assert len(body["done"]) == 1
+    assert body["done"][0]["resolution"]["by_username"] == "Tester"
+
+
+async def test_todo_item_can_only_be_answered_once(client, auth_headers):
+    """Two staff hitting Dismiss together must not both win."""
+    from app.services import todo
+
+    raised = await todo.raise_item(
+        GUILD,
+        "rejoin",
+        subject={"roblox_id": "99", "name": "Bob"},
+        detail="Rejoined after a kick",
+        actions=["dismiss", "ban"],
+        dedupe="rejoin:99",
+    )
+    assert raised is not None
+
+    with discord_stubs():
+        first = await client.post(
+            f"/{GUILD}/ResolveTodo/{raised['_id']}",
+            headers=auth_headers,
+            json={"action": "dismiss"},
+        )
+        second = await client.post(
+            f"/{GUILD}/ResolveTodo/{raised['_id']}",
+            headers=auth_headers,
+            json={"action": "dismiss"},
+        )
+
+    assert first.status_code == 200
+    assert second.status_code == 409
+
+    with discord_stubs():
+        feed = await client.get(f"/{GUILD}/GetTodo", headers=auth_headers)
+
+    done = feed.json()["done"]
+    assert [entry["id"] for entry in done] == [raised["_id"]]
+    assert done[0]["resolution"]["by_username"] == "Tester"
+    assert done[0]["status"] == "dismissed"
+
+
+async def test_todo_raise_is_deduplicated_while_open(client, auth_headers):
+    from app.services import todo
+
+    first = await todo.raise_item(
+        GUILD, "rejoin", subject={"roblox_id": "99", "name": "Bob"}, dedupe="rejoin:99"
+    )
+    second = await todo.raise_item(
+        GUILD, "rejoin", subject={"roblox_id": "99", "name": "Bob"}, dedupe="rejoin:99"
+    )
+
+    assert first is not None
+    assert second is None
+
+
+async def test_expired_todo_runs_its_default_action_in_game(client, auth_headers):
+    """Nobody clicked within the window, so the sweep bans on the panel's behalf."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import scheduler, todo
+
+    raised = await todo.raise_item(
+        GUILD,
+        "rejoin",
+        subject={"roblox_id": "99", "name": "Bob"},
+        actions=["dismiss", "ban"],
+        dedupe="rejoin:99",
+        deadline_seconds=120,
+        default_action="ban",
+    )
+    assert raised is not None
+
+    # Pull the deadline into the past rather than waiting two minutes.
+    await db.todo_col().update_one({"_id": raised["_id"]}, {"$set": {"deadline_at": 1}})
+
+    run = AsyncMock(return_value=(200, {}))
+    with patch("app.services.prc.run_command", run):
+        handled = await scheduler.sweep()
+
+    assert handled == 1
+    run.assert_awaited_once()
+    assert run.await_args.args[1] == ":ban 99"
+
+    document = await db.todo_col().find_one({"_id": raised["_id"]})
+    assert document["status"] == "expired"
+    assert document["resolution"]["by_username"] == "Auto"
+    assert document["resolution"]["action"] == "ban"
+
+
+async def test_failed_ban_hands_the_todo_item_back(client, auth_headers):
+    """A rejected ER:LC command must not leave the item marked done."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import todo
+
+    raised = await todo.raise_item(
+        GUILD,
+        "rejoin",
+        subject={"roblox_id": "99", "name": "Bob"},
+        actions=["dismiss", "ban"],
+        dedupe="rejoin:99",
+    )
+
+    with discord_stubs():
+        with patch(
+            "app.services.prc.run_command",
+            AsyncMock(return_value=(422, {"message": "The private server is currently offline"})),
+        ):
+            response = await client.post(
+                f"/{GUILD}/ResolveTodo/{raised['_id']}",
+                headers=auth_headers,
+                json={"action": "ban"},
+            )
+
+        assert response.status_code == 400
+        feed = await client.get(f"/{GUILD}/GetTodo", headers=auth_headers)
+
+    assert [entry["id"] for entry in feed.json()["open"]] == [raised["_id"]]
+
+
+async def test_erlc_reads_cost_one_request(client, auth_headers):
+    """Every log feed reads the shared snapshot instead of its own route."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import prc
+
+    await db.server_keys_col().insert_one({"_id": int(GUILD), "key": "server-key"})
+
+    body = {
+        "Name": "Test",
+        "OwnerId": 1,
+        "CoOwnerIds": [],
+        "CurrentPlayers": 0,
+        "MaxPlayers": 40,
+        "JoinKey": "joinkey",
+        "KillLogs": [{"Killer": "A:1", "Killed": "B:2", "Timestamp": 5}],
+        "CommandLogs": [{"Player": "A:1", "Command": ":to B", "Timestamp": 6}],
+        "JoinLogs": [],
+        "ModCalls": [],
+    }
+
+    calls = {"n": 0}
+
+    async def once(*args, **kwargs):
+        calls["n"] += 1
+        return 200, body
+
+    prc.reset_state()
+    with patch("app.services.prc.request", side_effect=once):
+        with discord_stubs():
+            await client.get(f"/{GUILD}/GetERLCKillLogs", headers=auth_headers)
+            await client.get(f"/{GUILD}/GetERLCCommandLogs", headers=auth_headers)
+            await client.get(f"/{GUILD}/GetERLCJoinLogs", headers=auth_headers)
+            await client.get(f"/{GUILD}/GetERLCModLogs", headers=auth_headers)
+
+    assert calls["n"] == 1
+
+
+async def test_prc_holds_off_after_a_rate_limit(client, auth_headers):
+    """A 429 parks the bucket so the next call never reaches ER:LC."""
+    from unittest.mock import AsyncMock, patch
+
+    import httpx
+
+    from app.core import db
+    from app.services import prc
+
+    await db.server_keys_col().insert_one({"_id": int(GUILD), "key": "server-key"})
+    prc.reset_state()
+
+    limited = httpx.Response(
+        429,
+        headers={"Retry-After": "30", "content-type": "application/json"},
+        json={"message": "slow down"},
+    )
+
+    sent = {"n": 0}
+
+    async def send(*args, **kwargs):
+        sent["n"] += 1
+        return limited
+
+    # `prc` imported `client` by name, so the patch has to land on `prc` itself.
+    with patch("app.services.prc.client") as factory:
+        factory.return_value = AsyncMock(request=AsyncMock(side_effect=send))
+        first = await prc.request("GET", "/server", GUILD)
+        second = await prc.request("GET", "/server", GUILD)
+
+    assert first[0] == 429
+    assert second[0] == 429
+    # The second call was refused locally rather than sent.
+    assert sent["n"] == 1
+    assert prc.cooldown(f"server:{GUILD}") > 25
+
+
+async def _arm_rejoin_watch(decision=120, window=1800, punishment="ban", panel_managed=True):
+    """A guild whose kick timer is handed to the panel."""
+    from app.core import db
+    from app.services import settings as settings_service
+
+    await db.settings_col().update_one(
+        {"_id": int(GUILD)},
+        {
+            "$set": {
+                "ERLC.kick_timer": {
+                    "enabled": True,
+                    "time": window,
+                    "punishment": punishment,
+                    "panel_managed": panel_managed,
+                    "decision_seconds": decision,
+                }
+            }
+        },
+        upsert=True,
+    )
+    settings_service.forget(GUILD)
+
+
+def _snapshot(commands=(), joins=()):
+    return 200, {
+        "Name": "Test",
+        "OwnerId": 1,
+        "CoOwnerIds": [],
+        "CurrentPlayers": 1,
+        "MaxPlayers": 40,
+        "JoinKey": "joinkey",
+        "CommandLogs": list(commands),
+        "JoinLogs": list(joins),
+        "Players": [],
+        "Vehicles": [],
+        "Queue": [],
+    }
+
+
+async def test_scanner_raises_a_rejoin_after_a_kick(client, session_token):
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import scanner
+
+    await _arm_rejoin_watch(decision=120)
+    now = int(time.time())
+
+    quiet = _snapshot(commands=[{"Player": "A:1", "Command": ":h hi", "Timestamp": now - 100}])
+    kicked = _snapshot(
+        commands=[
+            {"Player": "A:1", "Command": ":h hi", "Timestamp": now - 100},
+            {"Player": "Remote Server", "Command": ":kick Bob", "Timestamp": now - 20},
+        ]
+    )
+    returned = _snapshot(
+        commands=kicked[1]["CommandLogs"],
+        joins=[{"Player": "Bob:99", "Join": True, "Timestamp": now}],
+    )
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[quiet, kicked, returned])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    raised = await db.todo_col().find_one({"guild_id": GUILD, "kind": "rejoin"})
+
+    assert raised is not None
+    assert raised["subject"] == {"roblox_id": "99", "name": "Bob"}
+    assert raised["default_action"] == "ban"
+    assert raised["deadline_at"] == raised["created_at"] + 120
+    assert raised["actions"] == ["dismiss", "ban"]
+
+
+async def test_scanner_counts_panel_kicks_not_just_in_game_ones(client, session_token):
+    """The bot skips "Remote Server" commands; kicking from the panel must count."""
+    import time
+
+    from app.services import scanner
+
+    guild = scanner.GuildState()
+    now = int(time.time())
+
+    scanner.note_kicks(
+        guild,
+        [{"Player": "Remote Server", "Command": ":kick Bob", "Timestamp": now - 10}],
+        1800,
+    )
+
+    assert "bob" in guild.kicked
+
+
+async def test_scanner_reads_every_target_of_one_kick(client, session_token):
+    import time
+
+    from app.services import scanner
+
+    guild = scanner.GuildState()
+    now = int(time.time())
+
+    scanner.note_kicks(
+        guild,
+        [{"Player": "Remote Server", "Command": ":kick Bob,Ann , Cal", "Timestamp": now - 5}],
+        1800,
+    )
+
+    assert set(guild.kicked) == {"bob", "ann", "cal"}
+
+
+async def test_scanner_ignores_a_rejoin_after_the_window(client, session_token):
+    """A buffered join long after its kick is not a rejoin."""
+    import time
+
+    from app.core import db
+    from app.services import scanner
+
+    guild = scanner.GuildState()
+    guild.primed = True
+    now = int(time.time())
+
+    scanner.note_kicks(
+        guild, [{"Player": "Remote Server", "Command": ":kick Bob", "Timestamp": now - 30}], 1800
+    )
+
+    config = {"window": 60, "decision": 120, "punishment": "ban"}
+    raised = await scanner.note_rejoins(
+        GUILD,
+        guild,
+        # 400 seconds after the kick, far outside the 60 second window.
+        [{"Player": "Bob:99", "Join": True, "Timestamp": now + 370}],
+        config,
+    )
+
+    assert raised == 0
+    assert await db.todo_col().find_one({"guild_id": GUILD}) is None
+
+
+async def test_scanner_skips_guilds_that_did_not_hand_over(client, session_token):
+    """With panel_managed off the bot still owns this, so we must not act."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import scanner
+
+    await _arm_rejoin_watch(panel_managed=False)
+
+    call = AsyncMock(return_value=_snapshot())
+    with patch("app.services.prc.snapshot", call):
+        wait = await scanner.tick(GUILD)
+
+    call.assert_not_awaited()
+    assert wait == scanner.DISCOVERY_TICK
+    assert GUILD not in await scanner.discover()
+
+
+async def test_scanner_discovers_only_keyed_and_armed_guilds(client, session_token):
+    from app.core import db
+    from app.services import scanner
+
+    await _arm_rejoin_watch()
+
+    # Armed but with no server key, so there is nothing to poll.
+    assert await scanner.discover() == set()
+
+    await db.server_keys_col().insert_one({"_id": int(GUILD), "key": "server-key"})
+    assert await scanner.discover() == {GUILD}
+
+
+async def _arm_rdm(threshold=3, window=20, sniper_distance=250, sniper_repeats=2, calibration=False):
+    from app.core import db
+    from app.services import settings as settings_service
+
+    await db.settings_col().update_one(
+        {"_id": int(GUILD)},
+        {
+            "$set": {
+                "ERLC.rdm_panel_managed": True,
+                "ERLC.rdm_threshold": threshold,
+                "ERLC.rdm_window": window,
+                "ERLC.sniper_distance": sniper_distance,
+                "ERLC.sniper_repeats": sniper_repeats,
+                "ERLC.calibration": calibration,
+            }
+        },
+        upsert=True,
+    )
+    settings_service.forget(GUILD)
+
+
+def _kill(killer, killed, at):
+    return {"Killer": killer, "Killed": killed, "Timestamp": at}
+
+
+def _player(user_id, x, z, name="P"):
+    return {
+        "Player": f"{name}{user_id}:{user_id}",
+        "Team": "Civilian",
+        "Permission": "Normal",
+        "Location": {"LocationX": x, "LocationZ": z, "PostalCode": "1", "StreetName": "S"},
+    }
+
+
+async def test_rdm_burst_raises_one_incident_with_its_victims(client, session_token):
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import scanner
+
+    await _arm_rdm(threshold=3, window=20)
+
+    quiet = _snapshot()
+    spree = _snapshot()
+    spree[1]["KillLogs"] = [
+        _kill("Bad:1", "Ann:2", 1000),
+        _kill("Bad:1", "Cal:3", 1005),
+        _kill("Bad:1", "Dee:4", 1012),
+    ]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[quiet, spree])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    raised = await db.todo_col().find({"guild_id": GUILD, "kind": "rdm"}).to_list(length=10)
+
+    assert len(raised) == 1
+    assert raised[0]["subject"]["name"] == "Bad"
+    assert [victim["name"] for victim in raised[0]["payload"]["victims"]] == ["Ann", "Cal", "Dee"]
+    assert raised[0]["actions"] == ["dismiss", "kick", "ban"]
+    # No countdown: a human decides, nothing happens on its own.
+    assert raised[0]["deadline_at"] == 0
+
+
+async def test_kills_under_the_threshold_raise_nothing(client, session_token):
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import scanner
+
+    await _arm_rdm(threshold=4, window=20)
+
+    quiet = _snapshot()
+    spread = _snapshot()
+    spread[1]["KillLogs"] = [_kill("Bad:1", "Ann:2", 1000), _kill("Bad:1", "Cal:3", 1005)]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[quiet, spread])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    assert await db.todo_col().find_one({"guild_id": GUILD, "kind": "rdm"}) is None
+
+
+async def test_self_kills_never_count_as_rdm(client, session_token):
+    from app.services import scanner
+
+    guild = scanner.GuildState()
+    kills = scanner.fresh_kills(
+        guild,
+        [_kill("Bad:1", "Bad:1", 1000), _kill("Bad:1", "Bad:1", 1002)],
+    )
+
+    assert kills == []
+
+
+async def test_sniper_needs_repeats_before_it_raises(client, session_token):
+    """One long shot is not evidence; the second one is."""
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import scanner
+
+    await _arm_rdm(threshold=99, sniper_distance=250, sniper_repeats=2)
+    now = int(time.time())
+
+    # Killer and victim are 1000 map units apart, far past the threshold.
+    players = [_player("1", 0.0, 0.0, "Bad"), _player("2", 1000.0, 0.0, "Ann")]
+
+    first = _snapshot()
+    first[1]["Players"] = players
+
+    second = _snapshot()
+    second[1]["Players"] = players
+    second[1]["KillLogs"] = [_kill("Bad:1", "Ann:2", now)]
+
+    third = _snapshot()
+    third[1]["Players"] = players
+    third[1]["KillLogs"] = [_kill("Bad:1", "Ann:2", now), _kill("Bad:1", "Ann:2", now + 1)]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[first, second, third])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+        after_one = await db.todo_col().find_one({"guild_id": GUILD, "kind": "sniper_rdm"})
+        await scanner.tick(GUILD)
+
+    assert after_one is None
+
+    raised = await db.todo_col().find_one({"guild_id": GUILD, "kind": "sniper_rdm"})
+    assert raised is not None
+    assert raised["payload"]["distance"] == 1000
+
+
+async def test_close_range_kills_are_not_snipes(client, session_token):
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import scanner
+
+    await _arm_rdm(threshold=99, sniper_distance=250, sniper_repeats=1)
+    now = int(time.time())
+
+    players = [_player("1", 0.0, 0.0, "Bad"), _player("2", 10.0, 10.0, "Ann")]
+
+    first = _snapshot()
+    first[1]["Players"] = players
+    second = _snapshot()
+    second[1]["Players"] = players
+    second[1]["KillLogs"] = [_kill("Bad:1", "Ann:2", now)]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[first, second])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    assert await db.todo_col().find_one({"guild_id": GUILD, "kind": "sniper_rdm"}) is None
+
+
+async def test_a_kill_with_no_usable_position_is_skipped(client, session_token):
+    """Stale samples say nothing about distance, so nothing is claimed."""
+    from app.services import scanner
+
+    guild = scanner.GuildState()
+    guild.positions = [(1000, {"1": (0.0, 0.0), "2": (900.0, 0.0)})]
+
+    # The kill is far outside the skew window from the only sample we hold.
+    assert scanner.kill_distance(guild, "1", "2", 1000 + scanner.POSITION_SKEW + 5) is None
+    # Inside it, the distance is usable.
+    assert scanner.kill_distance(guild, "1", "2", 1005) == 900.0
+
+
+async def test_calibration_records_movement_and_kill_distance(client, session_token):
+    import time
+    from unittest.mock import AsyncMock, patch
+
+    from app.core import db
+    from app.services import scanner
+
+    await _arm_rdm(threshold=99, sniper_distance=0, calibration=True)
+    now = int(time.time())
+
+    first = _snapshot()
+    first[1]["Players"] = [_player("1", 0.0, 0.0, "Bad"), _player("2", 300.0, 0.0, "Ann")]
+
+    # Bad moved 50 units between ticks.
+    second = _snapshot()
+    second[1]["Players"] = [_player("1", 50.0, 0.0, "Bad"), _player("2", 300.0, 0.0, "Ann")]
+    second[1]["KillLogs"] = [_kill("Bad:1", "Ann:2", now)]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[first, second])):
+        await scanner.tick(GUILD)
+        await scanner.tick(GUILD)
+
+    movement = await db.calibration_col().find({"kind": "movement"}).to_list(length=20)
+    kills = await db.calibration_col().find({"kind": "kill_distance"}).to_list(length=20)
+
+    assert 50.0 in [row["value"] for row in movement]
+    assert [row["value"] for row in kills] == [250.0]
+
+
+async def test_calibration_summary_reports_percentiles(client, auth_headers):
+    from app.core import db
+
+    await db.calibration_col().insert_many(
+        [
+            {"guild_id": GUILD, "kind": "movement", "value": float(value), "at": 1}
+            for value in range(1, 101)
+        ]
+    )
+
+    with discord_stubs():
+        response = await client.get(f"/{GUILD}/GetCalibration", headers=auth_headers)
+
+    body = response.json()
+    assert body["movement"]["samples"] == 100
+    assert body["movement"]["p50"] == 51.0
+    assert body["movement"]["max"] == 100.0
+    assert body["kill_distance"]["samples"] == 0
+
+
+async def test_position_sample_exactly_at_the_skew_limit_still_counts(client, session_token):
+    from app.services import scanner
+
+    guild = scanner.GuildState()
+    guild.positions = [(1000, {"1": (0.0, 0.0), "2": (900.0, 0.0)})]
+
+    assert scanner.kill_distance(guild, "1", "2", 1000 + scanner.POSITION_SKEW) == 900.0
+    assert scanner.kill_distance(guild, "1", "2", 1000 + scanner.POSITION_SKEW + 1) is None

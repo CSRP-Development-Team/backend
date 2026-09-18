@@ -70,6 +70,8 @@ PANEL_ACTIONS: list[tuple[str, str, str, int]] = [
     ("panel.request.ack", "Acknowledge requests", "Acknowledge a staff request.", MODERATOR),
     ("panel.request.ackAll", "Acknowledge all requests", "Clear the whole request queue.", MODERATOR),
     ("panel.assistance.request", "Request assistance", "Ask other staff for help.", MODERATOR),
+    ("panel.todo.view", "See the To Do list", "Open the panel's To Do queue.", MODERATOR),
+    ("panel.todo.resolve", "Answer To Do items", "Dismiss or complete a To Do item.", MODERATOR),
 ]
 
 PLAYER_COMMANDS: list[tuple[str, str, int]] = [

@@ -25,7 +25,7 @@ async def client():
 
     # Reset every module level cache so tests never leak into each other.
     from app.core import auth, permissions
-    from app.services import erlc, prc, settings as settings_service
+    from app.services import erlc, prc, scanner, settings as settings_service
     from app.routers import users as users_router
 
     auth._sessions.clear()
@@ -33,8 +33,8 @@ async def client():
     permissions._custom.clear()
     settings_service._cache.clear()
     erlc._grouped.clear()
-    prc._keys.clear()
-    prc._server.clear()
+    prc.reset_state()
+    scanner.reset_state()
     users_router._guilds.clear()
     users_router._affiliates.clear()
 

@@ -25,6 +25,7 @@ PREFERENCE_KEYS = [
     "StaffView",
     "ERLCView",
     "LogView",
+    "TodoView",
     "AutomaticShifts",
     "ShiftReports",
     "Punishments",
@@ -38,6 +39,7 @@ PREFERENCE_DEFAULTS = {
     "StaffView": True,
     "ERLCView": True,
     "LogView": True,
+    "TodoView": True,
     "AutomaticShifts": False,
     "ShiftReports": False,
     "Punishments": False,
@@ -185,6 +187,7 @@ class Preferences(BaseModel):
     StaffView: bool = True
     ERLCView: bool = True
     LogView: bool = True
+    TodoView: bool = True
     AutomaticShifts: bool = False
     ShiftReports: bool = False
     Punishments: bool = False

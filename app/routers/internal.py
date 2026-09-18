@@ -13,7 +13,7 @@ from app.core import db, permissions
 from app.core.auth import require_static_token
 from app.core.events import broker
 from app.core.util import integer, new_id, now, text
-from app.services import discord
+from app.services import discord, todo
 
 logger = logging.getLogger(__name__)
 
@@ -116,3 +116,23 @@ async def push_notification(body: dict = Body(default_factory=dict)):
         }
     )
     return {"ok": True, "id": identifier}
+
+
+@router.post("/Internal/{guild_id}/ResolveTodo/{item_id}")
+async def internal_resolve_todo(
+    guild_id: str = Path(), item_id: str = Path(), body: dict = Body(default_factory=dict)
+):
+    """A Discord alert's buttons answering a To Do item.
+
+    The same claim and command path the panel uses, so whichever surface a
+    staff member happens to be looking at, the incident is answered once.
+    """
+    status, message = await todo.answer(
+        guild_id,
+        item_id,
+        text(body.get("action")),
+        by_id=text(body.get("by_id")),
+        by_username=text(body.get("by_username"), "a staff member"),
+    )
+
+    return {"ok": status == 200, "status": status, "message": message}

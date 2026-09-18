@@ -35,6 +35,7 @@ from app.routers import (
     webhooks,
     whitelabel,
 )
+from app.services import scanner, scheduler
 from app.services.http import close_all
 
 logging.basicConfig(
@@ -53,8 +54,13 @@ async def lifespan(_: FastAPI):
     if not config.BOT_API_TOKEN:
         logger.warning("BOT_API_TOKEN is not set, actions needing the bot will fail cleanly")
 
+    scheduler.start()
+    scanner.start()
+
     yield
 
+    await scanner.stop()
+    await scheduler.stop()
     indexes.cancel()
     await close_all()
     db.close()
