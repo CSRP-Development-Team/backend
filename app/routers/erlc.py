@@ -178,9 +178,10 @@ async def positions(context: Guild):
         return _unavailable(error)
 
     flags = scanner.flags_for(context.guild_id)
+    everyone = erlc.rows(body, "Players")
     players = []
 
-    for entry in erlc.rows(body, "Players"):
+    for entry in everyone:
         parsed = erlc.player_entry(entry)
         location = parsed["Location"]
         if not location:
@@ -206,6 +207,9 @@ async def positions(context: Guild):
 
     return {
         "Players": players,
+        # Everyone in game, including any ER:LC sent no location for. The map
+        # uses the gap between the two to explain an empty view.
+        "Total": len(everyone),
         "FetchedAt": now(),
         # False means movement flags are not being calculated yet, so the map
         # should not imply that nobody is suspicious.
