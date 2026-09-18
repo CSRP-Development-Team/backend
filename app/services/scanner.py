@@ -47,6 +47,9 @@ KICK_COMMANDS = (":kick",)
 POSITION_SKEW = 20
 POSITION_SAMPLES = 6
 
+# Beyond this many seconds between two samples, movement says nothing useful.
+MAX_SAMPLE_GAP = 60
+
 # How long a sniper hit counts toward the repeat threshold.
 SNIPER_MEMORY = 600
 
@@ -71,6 +74,7 @@ class GuildState:
         self.last_kill: int = 0
         self.primed: bool = False
         self.positions: list[tuple[int, dict[str, tuple[float, float]]]] = []
+        self.last_sample: int = 0
         self.sniper_hits: dict[str, list[int]] = {}
         self.recent_commands: list[dict] = []
         self.recent_joins: dict[str, int] = {}
@@ -237,7 +241,13 @@ def sample_positions(guild: GuildState, rows: list[dict], moment: int) -> dict[s
     """Record where everyone is, returning how far each player moved.
 
     Distances are in map units, where the official 3121 pixel map spans the
-    whole world and 0,0 is its centre.
+    whole world and 0,0 is its centre, and are scaled to one standard tick.
+    Ticks are not evenly spaced: an idle guild runs slower and a rate limit or
+    a slow response stretches the gap further. Without scaling, a longer gap
+    makes ordinary driving look like a teleport.
+
+    An implausibly long gap returns nothing at all, because scaling cannot
+    recover what happened in between.
     """
     current: dict[str, tuple[float, float]] = {}
 
@@ -249,16 +259,21 @@ def sample_positions(guild: GuildState, rows: list[dict], moment: int) -> dict[s
         current[parsed["ID"]] = (location["X"], location["Z"])
 
     moved: dict[str, float] = {}
-    if guild.positions:
+    elapsed = moment - guild.last_sample if guild.last_sample else 0
+
+    if guild.positions and 0 < elapsed <= MAX_SAMPLE_GAP:
         _, previous = guild.positions[-1]
+        scale = ACTIVE_TICK / elapsed
+
         for user_id, (x, z) in current.items():
             before = previous.get(user_id)
             if before is None:
                 continue
-            moved[user_id] = math.hypot(x - before[0], z - before[1])
+            moved[user_id] = math.hypot(x - before[0], z - before[1]) * scale
 
     guild.positions.append((moment, current))
     del guild.positions[:-POSITION_SAMPLES]
+    guild.last_sample = moment
 
     return moved
 
@@ -508,7 +523,10 @@ def flag_movement(
         guild.flags[user_id] = {
             "until": moment + FLAG_DURATION,
             "moved": int(moved),
-            "reason": f"Moved {int(moved)} map units in one tick with no teleport command.",
+            "reason": (
+                f"Covered {int(moved)} map units in {int(ACTIVE_TICK)}s "
+                "with no teleport command to explain it."
+            ),
         }
 
     for user_id in [key for key, value in guild.flags.items() if value["until"] <= moment]:
