@@ -1386,6 +1386,7 @@ async def test_calibration_records_movement_and_kill_distance(client, session_to
 
     with patch("app.services.prc.snapshot", AsyncMock(side_effect=[first, second])):
         await scanner.tick(GUILD)
+        _rewind(GUILD)
         await scanner.tick(GUILD)
 
     movement = await db.calibration_col().find({"kind": "movement"}).to_list(length=20)
@@ -1444,6 +1445,17 @@ async def _arm_map(teleport_distance=400):
     settings_service.forget(GUILD)
 
 
+def _rewind(guild_id, seconds=15):
+    """Pretend the previous position sample was a normal tick ago.
+
+    Tests run their ticks inside the same second, and movement is scaled by the
+    real gap between samples, so without this every test would measure nothing.
+    """
+    from app.services import scanner
+
+    scanner.state(guild_id).last_sample -= seconds
+
+
 async def test_an_unexplained_jump_flags_the_player(client, session_token):
     from unittest.mock import AsyncMock, patch
 
@@ -1460,6 +1472,7 @@ async def test_an_unexplained_jump_flags_the_player(client, session_token):
 
     with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
         await scanner.tick(GUILD)
+        _rewind(GUILD)
         await scanner.tick(GUILD)
 
     flags = scanner.flags_for(GUILD)
@@ -1488,6 +1501,7 @@ async def test_a_jump_explained_by_a_teleport_is_not_flagged(client, session_tok
 
     with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
         await scanner.tick(GUILD)
+        _rewind(GUILD)
         await scanner.tick(GUILD)
 
     assert scanner.flags_for(GUILD) == {}
@@ -1511,6 +1525,7 @@ async def test_a_player_who_just_joined_is_not_flagged(client, session_token):
 
     with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
         await scanner.tick(GUILD)
+        _rewind(GUILD)
         await scanner.tick(GUILD)
 
     assert scanner.flags_for(GUILD) == {}
@@ -1530,6 +1545,7 @@ async def test_ordinary_driving_is_not_flagged(client, session_token):
 
     with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
         await scanner.tick(GUILD)
+        _rewind(GUILD)
         await scanner.tick(GUILD)
 
     assert scanner.flags_for(GUILD) == {}
@@ -1571,3 +1587,46 @@ async def test_positions_endpoint_drops_players_with_no_location(client, auth_he
     assert players[0]["Flagged"] is False
     # Both counts, so the map can say why it looks empty.
     assert response.json()["Total"] == 2
+
+
+async def test_a_long_gap_between_samples_is_not_a_teleport(client, session_token):
+    """Ticks are not evenly spaced, and a slow one must not look like a jump."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import scanner
+
+    await _arm_map(teleport_distance=1500)
+
+    here = _snapshot()
+    here[1]["Players"] = [_player("1", 0.0, 0.0, "Bad")]
+    there = _snapshot()
+    there[1]["Players"] = [_player("1", 1400.0, 0.0, "Bad")]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
+        await scanner.tick(GUILD)
+        # Four ticks worth of driving, arriving in one sample.
+        _rewind(GUILD, 60)
+        await scanner.tick(GUILD)
+
+    # 1400 units over 60s is 350 per tick, nowhere near the threshold.
+    assert scanner.flags_for(GUILD) == {}
+
+
+async def test_a_gap_beyond_the_limit_measures_nothing(client, session_token):
+    from unittest.mock import AsyncMock, patch
+
+    from app.services import scanner
+
+    await _arm_map(teleport_distance=100)
+
+    here = _snapshot()
+    here[1]["Players"] = [_player("1", 0.0, 0.0, "Bad")]
+    there = _snapshot()
+    there[1]["Players"] = [_player("1", 3000.0, 0.0, "Bad")]
+
+    with patch("app.services.prc.snapshot", AsyncMock(side_effect=[here, there])):
+        await scanner.tick(GUILD)
+        _rewind(GUILD, scanner.MAX_SAMPLE_GAP + 10)
+        await scanner.tick(GUILD)
+
+    assert scanner.flags_for(GUILD) == {}

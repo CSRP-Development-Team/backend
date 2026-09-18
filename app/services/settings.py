@@ -64,9 +64,11 @@ BASE_CONFIGURATION: dict[str, Any] = {
         # The default is a placeholder until a live session is measured.
         "sniper_distance": 250,
         "sniper_repeats": 2,
-        # Map units a player can cross between two ticks without a teleport
-        # explaining it. Another placeholder until calibration is run.
-        "teleport_distance": 400,
+        # Map units a player can cross in one tick without a teleport
+        # explaining it. Ordinary driving was measured at around 650, and the
+        # whole map is 3121 across, so this sits well above traffic and below
+        # a real jump. Calibration mode is still the way to set it properly.
+        "teleport_distance": 1500,
         # Records observed movement and kill distances so the two numbers above
         # can be set from real data rather than guessed.
         "calibration": False,
