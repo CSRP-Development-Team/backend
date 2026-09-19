@@ -3,7 +3,7 @@
 import copy
 from typing import Any
 
-from app.core import db
+from app.core import db, snowflakes
 from app.core.cache import TtlCache
 from app.core.util import deep_merge, dotted, jsonable
 
@@ -139,7 +139,9 @@ async def save(guild_id: str, patch: dict) -> None:
     if not db.available():
         raise RuntimeError("MongoDB is not configured")
 
-    flat = dotted(patch)
+    # The dashboard works in strings and the bot in integers. Settle it here so
+    # stored ids have one type, whichever surface wrote them last.
+    flat = dotted(snowflakes.normalise(patch))
     if not flat:
         return
 
