@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -110,3 +111,58 @@ async def friend_counts(user_id: str | int) -> dict[str, int]:
     counts["followers"] = int((followers or {}).get("count", 0))
     counts["following"] = int((following or {}).get("count", 0))
     return counts
+
+
+ROBLOX_USERNAME = re.compile(r"^[A-Za-z0-9_]{3,20}$")
+
+
+def _nickname_candidates(member: dict) -> list[str]:
+    """Roblox usernames worth trying from a member's Discord nickname.
+
+    Most nicknames here are the bare username, but on duty they can carry a
+    callsign and rank in front, as in `LA-12 | SGT | RobloxUsername`, where the
+    username is the last segment. Middle segments are never tried on their own:
+    `SGT` could well be somebody else's real account.
+    """
+    user = member.get("user") or {}
+    display = member.get("nick") or user.get("global_name") or user.get("username") or ""
+
+    names: list[str] = []
+    for segment in (display, display.rsplit("|", 1)[-1]):
+        cleaned = segment.strip()
+        if ROBLOX_USERNAME.match(cleaned) and cleaned not in names:
+            names.append(cleaned)
+    return names
+
+
+async def name_for_discord(guild_id: str, discord_id: str) -> str:
+    """The Roblox username behind a Discord member, or an empty string.
+
+    In game commands name people by their Roblox username, so anything the
+    panel runs on behalf of a staff member has to resolve them first. The link
+    they made through the dashboard is authoritative; failing that their
+    nickname is used, which is the convention on these servers.
+    """
+    from app.core import db
+    from app.services import discord
+
+    if db.available():
+        document = await db.oauth2_col().find_one(
+            {"discord_id": {"$in": [str(discord_id), int(discord_id)]}}
+        )
+        if document and document.get("roblox_id"):
+            profile = await get_user(document["roblox_id"])
+            name = (profile or {}).get("name")
+            if name:
+                return str(name)
+
+    member = await discord.get_member(str(guild_id), str(discord_id))
+    if not member:
+        return ""
+
+    for candidate in _nickname_candidates(member):
+        profile = await get_user_by_username(candidate)
+        if profile and profile.get("name"):
+            return str(profile["name"])
+
+    return ""

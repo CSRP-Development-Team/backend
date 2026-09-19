@@ -392,7 +392,8 @@ async def add_time(context: Guild, shift_id: str = Path(), body: dict = Body(def
 
     seconds = max(0, integer(body.get("seconds")))
     result = await db.shifts_col().update_one(
-        {"_id": shift_id, "Guild": int(context.guild_id)}, {"$inc": {"AddedTime": seconds}}
+        {"_id": shift_service.identifier(shift_id), "Guild": int(context.guild_id)},
+        {"$inc": {"AddedTime": seconds}},
     )
     if not result.matched_count:
         return JSONResponse({"message": "That shift no longer exists."}, status_code=404)
@@ -407,7 +408,8 @@ async def remove_time(context: Guild, shift_id: str = Path(), body: dict = Body(
 
     seconds = max(0, integer(body.get("seconds")))
     result = await db.shifts_col().update_one(
-        {"_id": shift_id, "Guild": int(context.guild_id)}, {"$inc": {"RemovedTime": seconds}}
+        {"_id": shift_service.identifier(shift_id), "Guild": int(context.guild_id)},
+        {"$inc": {"RemovedTime": seconds}},
     )
     if not result.matched_count:
         return JSONResponse({"message": "That shift no longer exists."}, status_code=404)
@@ -456,11 +458,13 @@ async def force_end_shift(context: Guild, shift_id: str = Path()):
 async def void_shift(context: Guild, shift_id: str = Path()):
     context.require(permissions.MANAGEMENT, "panel.shift.void")
 
-    document = await db.shifts_col().find_one({"_id": shift_id, "Guild": int(context.guild_id)})
+    document = await db.shifts_col().find_one(
+        {"_id": shift_service.identifier(shift_id), "Guild": int(context.guild_id)}
+    )
     if not document:
         return JSONResponse({"message": "That shift no longer exists."}, status_code=404)
 
-    await db.shifts_col().delete_one({"_id": shift_id})
+    await db.shifts_col().delete_one({"_id": document["_id"]})
     await botipc.notify(
         "/duty_voided_actions",
         {"guild_id": int(context.guild_id), "user_id": int(document.get("UserID", 0)), "shift_id": shift_id},

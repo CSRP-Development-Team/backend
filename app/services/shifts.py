@@ -2,6 +2,9 @@
 
 from typing import Any
 
+from bson import ObjectId
+from bson.errors import InvalidId
+
 from app.core import db
 from app.core.util import integer, num, text
 
@@ -80,6 +83,23 @@ async def decorate(guild_id: str, documents: list[dict]) -> list[dict]:
         username, nickname = names.get(str(document.get("UserID")), ("", ""))
         result.append(serialise(document, username, nickname))
     return result
+
+
+def identifier(shift_id: Any) -> Any:
+    """A matcher for a shift's `_id`, whatever type it was stored as.
+
+    Shifts opened from the panel are given a string id, while the bot's own
+    shifts get an ObjectId, so querying by one form silently misses the other
+    and the shift looks as though it no longer exists.
+    """
+    raw = str(shift_id or "")
+    if not raw:
+        return raw
+
+    try:
+        return {"$in": [raw, ObjectId(raw)]}
+    except (InvalidId, TypeError):
+        return raw
 
 
 async def active_shift(guild_id: str, user_id: str) -> dict | None:
