@@ -8,7 +8,7 @@ from app.core.audit import record
 from app.core.auth import Guild
 from app.core.events import broker
 from app.core.util import integer, new_id, now, text
-from app.services import botipc, discord, settings as settings_service, shifts as shift_service
+from app.services import botipc, discord, quota as quota_service, settings as settings_service, shifts as shift_service
 
 logger = logging.getLogger(__name__)
 
@@ -186,13 +186,6 @@ async def _wave_preview(guild_id: str, period: int, omit_loas: bool, infraction_
     stored = await settings_service.load(guild_id)
     shift_settings = stored.get("shift_management") or {}
 
-    default_quota = integer(shift_settings.get("quota"))
-    role_quotas = {
-        str(entry.get("role")): integer(entry.get("quota"))
-        for entry in shift_settings.get("role_quotas") or []
-        if isinstance(entry, dict)
-    }
-
     window = period if period > 0 else 7 * 86_400
     period_end = now()
     period_start = period_end - window
@@ -233,10 +226,7 @@ async def _wave_preview(guild_id: str, period: int, omit_loas: bool, infraction_
             continue
 
         user_id = str(user.get("id"))
-        quota = default_quota
-        for role_id, role_quota in role_quotas.items():
-            if role_id in member_roles:
-                quota = max(quota, role_quota)
+        quota = quota_service.resolve(shift_settings, member_roles)
 
         shift_time = worked.get(user_id, 0)
         met = shift_time >= quota
