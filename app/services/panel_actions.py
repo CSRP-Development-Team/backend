@@ -9,6 +9,7 @@ import logging
 from app.core import db
 from app.core.events import broker
 from app.core.util import integer, new_id, now
+from app.services import shifts as shift_service
 from app.services import botipc
 from app.services.shifts import active_shift
 
@@ -41,7 +42,7 @@ async def start_shift(guild_id: str, user_id: str, shift_type: str = "Default") 
 
 async def end_shift(guild_id: str, shift_id: str) -> dict | None:
     document = await db.shifts_col().find_one(
-        {"_id": shift_id, "Guild": int(guild_id), "EndEpoch": 0}
+        {"_id": shift_service.identifier(shift_id), "Guild": int(guild_id), "EndEpoch": 0}
     )
     if not document:
         return None
@@ -53,7 +54,7 @@ async def end_shift(guild_id: str, shift_id: str) -> dict | None:
             entry["EndEpoch"] = finished
 
     await db.shifts_col().update_one(
-        {"_id": shift_id}, {"$set": {"EndEpoch": finished, "Breaks": breaks}}
+        {"_id": document["_id"]}, {"$set": {"EndEpoch": finished, "Breaks": breaks}}
     )
     await botipc.notify(
         "/duty_off_actions",
@@ -66,7 +67,7 @@ async def end_shift(guild_id: str, shift_id: str) -> dict | None:
 
 async def toggle_break(guild_id: str, shift_id: str) -> str | None:
     document = await db.shifts_col().find_one(
-        {"_id": shift_id, "Guild": int(guild_id), "EndEpoch": 0}
+        {"_id": shift_service.identifier(shift_id), "Guild": int(guild_id), "EndEpoch": 0}
     )
     if not document:
         return None
@@ -83,7 +84,7 @@ async def toggle_break(guild_id: str, shift_id: str) -> str | None:
         action = "/duty_break_actions"
         state = "paused"
 
-    await db.shifts_col().update_one({"_id": shift_id}, {"$set": {"Breaks": breaks}})
+    await db.shifts_col().update_one({"_id": document["_id"]}, {"$set": {"Breaks": breaks}})
     await botipc.notify(
         action,
         {"guild_id": int(guild_id), "user_id": integer(document.get("UserID")), "shift_id": shift_id},

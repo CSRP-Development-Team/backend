@@ -8,8 +8,9 @@ from app.core.audit import record
 from app.core.auth import Guild
 from app.core.events import broker
 from app.core.util import integer, new_id, now, text
-from app.services import botipc, discord, erlc, prc, settings as settings_service, todo
+from app.services import botipc, discord, erlc, prc, roblox, settings as settings_service, todo
 from app.services.panel_actions import end_shift, start_shift, toggle_break
+from app.services import shifts as shift_service
 from app.services.shifts import active_shift
 
 logger = logging.getLogger(__name__)
@@ -17,8 +18,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["panel"])
 
 PLAYER_COMMANDS = {
-    "BringPlayer": ("bring", ":bring {target}", permissions.MODERATOR),
-    "TeleportPlayer": ("teleport", ":to {target}", permissions.MODERATOR),
+    # Remote server management runs as the server, not as a person, so :bring
+    # and :to have nobody to move. Name both ends explicitly instead: :tp moves
+    # the first player to the second.
+    "BringPlayer": ("bring", ":tp {target} {executor}", permissions.MODERATOR),
+    "TeleportPlayer": ("teleport", ":tp {executor} {target}", permissions.MODERATOR),
     "KickPlayer": ("kick", ":kick {target}", permissions.MODERATOR),
     "BanPlayer": ("ban", ":ban {target}", permissions.ADMINISTRATOR),
     "JailPlayer": ("jail", ":jail {target}", permissions.MODERATOR),
@@ -62,7 +66,9 @@ async def panel_start_shift(context: Guild, body: dict = Body(default_factory=di
 async def panel_end_shift(context: Guild, ID: str = Query(default="")):
     context.require(permissions.MODERATOR, "panel.shift.end")
 
-    document = await db.shifts_col().find_one({"_id": ID, "Guild": int(context.guild_id)})
+    document = await db.shifts_col().find_one(
+        {"_id": shift_service.identifier(ID), "Guild": int(context.guild_id)}
+    )
     if not document:
         return JSONResponse({"message": "That shift no longer exists."}, status_code=404)
     if str(document.get("UserID")) != context.discord_id:
@@ -79,7 +85,9 @@ async def panel_end_shift(context: Guild, ID: str = Query(default="")):
 async def panel_toggle_break(context: Guild, ID: str = Query(default="")):
     context.require(permissions.MODERATOR, "panel.shift.break")
 
-    document = await db.shifts_col().find_one({"_id": ID, "Guild": int(context.guild_id)})
+    document = await db.shifts_col().find_one(
+        {"_id": shift_service.identifier(ID), "Guild": int(context.guild_id)}
+    )
     if not document:
         return JSONResponse({"message": "That shift no longer exists."}, status_code=404)
     if str(document.get("UserID")) != context.discord_id:
@@ -481,7 +489,20 @@ async def _run_player_command(context: Guild, action: str, target: str):
     if not target:
         return JSONResponse({"message": "Unknown player."}, status_code=400)
 
-    status, body = await prc.run_command(context.guild_id, template.format(target=target))
+    values = {"target": target}
+    if "{executor}" in template:
+        executor = await roblox.name_for_discord(context.guild_id, context.discord_id)
+        if not executor:
+            return JSONResponse(
+                {
+                    "message": "We could not work out your ROBLOX username. Link your account in "
+                    "Settings, or set your Discord nickname to your ROBLOX username."
+                },
+                status_code=400,
+            )
+        values["executor"] = executor
+
+    status, body = await prc.run_command(context.guild_id, template.format(**values))
     if status != 200:
         message = text(body.get("message")) or "That action failed."
         return JSONResponse({"message": message}, status_code=429 if status == 429 else 400)
@@ -503,6 +524,50 @@ async def _run_player_command(context: Guild, action: str, target: str):
     )
 
     return {"ok": True}
+
+
+@router.post("/{guild_id}/RunCommand")
+async def run_custom_command(context: Guild, body: dict = Body(default_factory=dict)):
+    """Run an arbitrary command in the linked server.
+
+    Management only, matching the bot's own `erlc command`. Everything run this
+    way is logged and audited, because it is the one action here that is not
+    constrained to a known verb.
+    """
+    context.require(permissions.MANAGEMENT, "panel.command.run")
+
+    command = text(body.get("command")).strip()
+    if not command:
+        return JSONResponse({"message": "Type a command to run."}, status_code=400)
+
+    if len(command) > 200:
+        return JSONResponse({"message": "That command is too long."}, status_code=400)
+
+    if not command.startswith(":"):
+        command = f":{command}"
+
+    status, reply = await prc.run_command(context.guild_id, command)
+    if status != 200:
+        message = text(reply.get("message")) or "That command failed."
+        return JSONResponse({"message": message}, status_code=429 if status == 429 else 400)
+
+    await db.panel_commands_col().insert_one(
+        {
+            "_id": new_id(),
+            "guild_id": context.guild_id,
+            "command": command,
+            "target": "",
+            "by": context.username,
+            "by_id": context.discord_id,
+            "epoch": now(),
+        }
+    )
+    await record(
+        context.guild_id, context.discord_id, context.username, context.level,
+        "Ran a command in game", "/panel", {"command": command},
+    )
+
+    return {"ok": True, "command": command}
 
 
 def _register_player_command(action: str) -> None:

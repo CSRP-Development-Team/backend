@@ -116,7 +116,7 @@ def rdm_settings(stored: dict) -> dict:
         "window": max(5, integer(erlc_settings.get("rdm_window"), 20)),
         "sniper_distance": max(0, integer(erlc_settings.get("sniper_distance"), 250)),
         "sniper_repeats": max(1, integer(erlc_settings.get("sniper_repeats"), 2)),
-        "teleport_distance": max(0, integer(erlc_settings.get("teleport_distance"), 400)),
+        "teleport_distance": max(0, integer(erlc_settings.get("teleport_distance"), 1500)),
         "calibration": erlc_settings.get("calibration") is True,
     }
 

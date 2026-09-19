@@ -3,6 +3,9 @@
 import re
 from typing import Any
 
+from bson import ObjectId
+from bson.errors import InvalidId
+
 from app.core import db
 from app.core.util import epoch_from_snowflake, integer, new_id, now, text
 from app.services import discord
@@ -91,6 +94,30 @@ async def create(
 
 
 async def find_one(guild_id: str, moderation_id: str) -> dict | None:
-    return await db.punishments_col().find_one(
-        {"Guild": int(guild_id), "$or": [{"_id": moderation_id}, {"ID": moderation_id}, {"Snowflake": moderation_id}]}
-    )
+    """One moderation, by whichever identifier the caller has.
+
+    The panel only ever holds strings, because that is what `serialise` sends
+    it, while the stored fields are typed: `_id` is an ObjectId and `Snowflake`
+    an integer. Matching a string against either finds nothing, so every shape
+    the id could take is offered.
+    """
+    identifier = text(moderation_id)
+    if not identifier:
+        return None
+
+    candidates: list[dict] = [
+        {"_id": identifier},
+        {"ID": identifier},
+        {"Snowflake": identifier},
+    ]
+
+    if identifier.isdigit():
+        numeric = int(identifier)
+        candidates += [{"_id": numeric}, {"ID": numeric}, {"Snowflake": numeric}]
+
+    try:
+        candidates.append({"_id": ObjectId(identifier)})
+    except (InvalidId, TypeError):
+        pass
+
+    return await db.punishments_col().find_one({"Guild": int(guild_id), "$or": candidates})
