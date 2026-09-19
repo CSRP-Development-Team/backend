@@ -1,8 +1,10 @@
 """Background work the panel needs running whether or not anyone is watching.
 
-Right now that is one job: answering To Do items whose countdown ran out. A
-kicked player rejoining has to be dealt with even when every staff member has
-the panel closed, so the decision cannot live in a browser.
+Two jobs run here: answering To Do items whose countdown ran out, and closing
+shift waves that have reached their end. A kicked player rejoining has to be
+dealt with even when every staff member has the panel closed, and a wave has to
+close on time whether or not anyone is watching, so neither decision can live in
+a browser.
 
 Polling the live server is `services/scanner.py`, which is a separate loop with
 its own cadence. This one only touches Mongo.
@@ -12,7 +14,7 @@ import asyncio
 import logging
 
 from app.core.util import text
-from app.services import todo
+from app.services import todo, waves
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,13 @@ async def _loop() -> None:
             raise
         except Exception:
             logger.exception("to do sweep failed")
+
+        try:
+            await waves.close_due()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("shift wave sweep failed")
 
         await asyncio.sleep(TICK_SECONDS)
 

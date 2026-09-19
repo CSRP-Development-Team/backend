@@ -1,0 +1,358 @@
+"""Inactivity points: quota discipline that accumulates across shift waves.
+
+Missing quota in a wave earns one point. Points are the only unit stored; the
+tier a member sits at (warning, strike, termination) is derived from how many
+unvoided points they hold, against thresholds the guild configures. Deriving it
+rather than storing it means voiding a single point walks somebody back down the
+ladder for free, which is what makes the whole thing reversible.
+
+A member can only earn one point per cooldown window, a week by default, so a
+run of short waves cannot terminate somebody in a day.
+
+Members on approved leave are skipped, since their quota was already waived.
+"""
+
+import logging
+from typing import Any
+
+from app.core import db
+from app.core.util import integer, new_id, now, text
+from app.services import discord, quota as quota_service, settings as settings_service
+
+logger = logging.getLogger(__name__)
+
+TIERS = ("warning", "strike", "termination")
+DEFAULT_COOLDOWN = 604_800
+
+
+def _config(stored: dict) -> dict:
+    """Thresholds and roles, guarded so they always ascend."""
+    raw = stored.get("inactivity_notices") or {}
+
+    warning = max(1, integer(raw.get("warning_points"), 1))
+    strike = max(warning + 1, integer(raw.get("strike_points"), 2))
+    termination = max(strike + 1, integer(raw.get("termination_points"), 6))
+
+    return {
+        "enabled": raw.get("enabled") is True,
+        "cooldown": max(0, integer(raw.get("cooldown"), DEFAULT_COOLDOWN)),
+        "warning_points": warning,
+        "strike_points": strike,
+        "termination_points": termination,
+        "warning_role": raw.get("warning_role"),
+        "strike_role": raw.get("strike_role"),
+        "termination_role": raw.get("termination_role"),
+        "strip_roles": raw.get("strip_roles") is True,
+        "channel": raw.get("channel"),
+        "direct_message": raw.get("direct_message") is True,
+    }
+
+
+def tier_for(points: int, config: dict) -> str:
+    """The highest tier this many points reaches, or an empty string."""
+    if points >= config["termination_points"]:
+        return "termination"
+    if points >= config["strike_points"]:
+        return "strike"
+    if points >= config["warning_points"]:
+        return "warning"
+    return ""
+
+
+def _role_for(tier: str, config: dict) -> Any:
+    return config.get(f"{tier}_role") if tier else None
+
+
+def serialise(document: dict) -> dict:
+    return {
+        "id": str(document.get("_id", "")),
+        "user_id": str(document.get("user_id", "")),
+        "username": text(document.get("username")),
+        "wave_id": str(document.get("wave_id", "")),
+        "wave_number": integer(document.get("wave_number")),
+        "awarded_at": integer(document.get("awarded_at")),
+        "seconds": integer(document.get("seconds")),
+        "quota": integer(document.get("quota")),
+        "voided": document.get("voided") is True,
+        "voided_by_username": text(document.get("voided_by_username")),
+        "voided_at": integer(document.get("voided_at")),
+    }
+
+
+async def _points_for(guild_id: str, user_id: str = "") -> list[dict]:
+    if not db.available():
+        return []
+
+    query: dict = {"guild_id": str(guild_id)}
+    if user_id:
+        query["user_id"] = str(user_id)
+
+    cursor = db.activity_points_col().find(query).sort("awarded_at", -1)
+    return await cursor.to_list(length=None)
+
+
+async def _active_count(guild_id: str, user_id: str) -> int:
+    if not db.available():
+        return 0
+    return await db.activity_points_col().count_documents(
+        {"guild_id": str(guild_id), "user_id": str(user_id), "voided": {"$ne": True}}
+    )
+
+
+async def ledger(guild_id: str) -> list[dict]:
+    """Every member holding points, worst first, with their tier."""
+    stored = await settings_service.load(guild_id)
+    config = _config(stored)
+
+    grouped: dict[str, dict] = {}
+    for document in await _points_for(guild_id):
+        user_id = str(document.get("user_id", ""))
+        if not user_id:
+            continue
+
+        entry = grouped.setdefault(
+            user_id,
+            {"user_id": user_id, "username": text(document.get("username")), "points": 0, "history": []},
+        )
+        entry["history"].append(serialise(document))
+        if document.get("voided") is not True:
+            entry["points"] += 1
+        if not entry["username"]:
+            entry["username"] = text(document.get("username"))
+
+    rows = []
+    for entry in grouped.values():
+        rows.append({**entry, "tier": tier_for(entry["points"], config)})
+
+    rows.sort(key=lambda entry: entry["points"], reverse=True)
+    return rows
+
+
+async def _on_leave(guild_id: str) -> set[str]:
+    """Members whose quota is already waived by approved leave."""
+    if not db.available():
+        return set()
+
+    excused: set[str] = set()
+    cursor = db.loas_col().find(
+        {"Guild": int(guild_id), "Accepted": True, "Expiry": {"$gte": now()}}
+    )
+    async for entry in cursor:
+        excused.add(str(entry.get("UserID")))
+    return excused
+
+
+async def _shortfalls(guild_id: str, wave: dict) -> list[dict]:
+    """Staff who did not meet quota in this wave, including those who did nothing.
+
+    The wave's own rankings only cover people who logged a shift, so anyone who
+    never went on duty is missing from them. They are exactly who this is for,
+    so the roster is rebuilt from the guild's staff roles instead.
+    """
+    stored = await settings_service.load(guild_id)
+    shift_settings = stored.get("shift_management") or {}
+    staff_settings = stored.get("staff_management") or {}
+
+    staff_role_ids = {str(entry) for entry in shift_settings.get("role") or []}
+    staff_role_ids |= {str(entry) for entry in staff_settings.get("role") or []}
+    if not staff_role_ids:
+        return []
+
+    worked = {
+        str(entry.get("user_id")): integer(entry.get("seconds"))
+        for entry in wave.get("rankings") or []
+    }
+    excused = await _on_leave(guild_id)
+
+    shortfalls = []
+    for member in await discord.list_members(guild_id):
+        user = member.get("user") or {}
+        user_id = str(user.get("id", ""))
+        if not user_id or user.get("bot"):
+            continue
+
+        member_roles = {str(entry) for entry in member.get("roles") or []}
+        if not member_roles & staff_role_ids:
+            continue
+        if user_id in excused:
+            continue
+
+        quota = quota_service.resolve(shift_settings, member_roles)
+        if quota <= 0:
+            continue
+
+        seconds = worked.get(user_id, 0)
+        if seconds >= quota:
+            continue
+
+        shortfalls.append(
+            {
+                "user_id": user_id,
+                "username": user.get("global_name") or user.get("username") or "Unknown member",
+                "seconds": seconds,
+                "quota": quota,
+            }
+        )
+
+    return shortfalls
+
+
+async def award(guild_id: str, wave: dict) -> list[dict]:
+    """Give a point to everyone who missed quota in a closed wave.
+
+    Returns the notices raised, each carrying the tier the member has now
+    reached, so the caller can hand them to the bot.
+    """
+    if not db.available():
+        return []
+
+    stored = await settings_service.load(guild_id)
+    config = _config(stored)
+    if not config["enabled"]:
+        return []
+
+    cutoff = now() - config["cooldown"] if config["cooldown"] else 0
+    notices = []
+
+    for entry in await _shortfalls(guild_id, wave):
+        user_id = entry["user_id"]
+
+        if cutoff:
+            recent = await db.activity_points_col().find_one(
+                {
+                    "guild_id": str(guild_id),
+                    "user_id": user_id,
+                    "voided": {"$ne": True},
+                    "awarded_at": {"$gte": cutoff},
+                }
+            )
+            if recent:
+                continue
+
+        before = await _active_count(guild_id, user_id)
+
+        document = {
+            "_id": new_id(),
+            "guild_id": str(guild_id),
+            "user_id": user_id,
+            "username": entry["username"],
+            "wave_id": str(wave.get("_id", "")),
+            "wave_number": integer(wave.get("number")),
+            "awarded_at": now(),
+            "seconds": entry["seconds"],
+            "quota": entry["quota"],
+            "voided": False,
+        }
+        await db.activity_points_col().insert_one(document)
+
+        after = before + 1
+        previous_tier = tier_for(before, config)
+        tier = tier_for(after, config)
+
+        notices.append(
+            {
+                **serialise(document),
+                "points": after,
+                "tier": tier,
+                "tier_changed": tier != previous_tier,
+            }
+        )
+
+    if notices:
+        logger.info(
+            "raised %s inactivity point(s) for guild %s from wave %s",
+            len(notices),
+            guild_id,
+            wave.get("number"),
+        )
+        await _notify(guild_id, config, notices)
+
+    return notices
+
+
+async def void(guild_id: str, point_id: str, voided_by: str, voided_by_username: str) -> dict | None:
+    """Void one point and walk the member back down the ladder if needed."""
+    if not db.available():
+        return None
+
+    document = await db.activity_points_col().find_one_and_update(
+        {"_id": point_id, "guild_id": str(guild_id), "voided": {"$ne": True}},
+        {
+            "$set": {
+                "voided": True,
+                "voided_by": str(voided_by),
+                "voided_by_username": voided_by_username,
+                "voided_at": now(),
+            }
+        },
+        return_document=True,
+    )
+    if not document:
+        return None
+
+    stored = await settings_service.load(guild_id)
+    config = _config(stored)
+
+    user_id = str(document.get("user_id"))
+    after = await _active_count(guild_id, user_id)
+    tier = tier_for(after, config)
+
+    notice = {
+        **serialise(document),
+        "points": after,
+        "tier": tier,
+        "tier_changed": True,
+        "voided": True,
+    }
+
+    await _notify(guild_id, config, [notice], voided=True)
+    return notice
+
+
+async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool = False) -> None:
+    """Hand the notices to the bot so it can move roles and announce."""
+    from app.services import botipc
+
+    payload = []
+    for notice in notices:
+        if not str(notice.get("user_id", "")).isdigit():
+            continue
+
+        payload.append(
+            {
+                "user_id": int(notice["user_id"]),
+                "username": notice.get("username", ""),
+                "points": integer(notice.get("points")),
+                "tier": notice.get("tier") or "",
+                "tier_changed": notice.get("tier_changed") is True,
+                "seconds": integer(notice.get("seconds")),
+                "quota": integer(notice.get("quota")),
+                "wave_number": integer(notice.get("wave_number")),
+                "role": _role_for(notice.get("tier") or "", config),
+                "clear_roles": [
+                    _role_for(tier, config)
+                    for tier in TIERS
+                    if tier != (notice.get("tier") or "") and _role_for(tier, config)
+                ],
+            }
+        )
+
+    if not payload:
+        return
+
+    await botipc.notify(
+        "/inactivity_notice",
+        {
+            "guild_id": int(guild_id),
+            "voided": voided,
+            "channel": config["channel"],
+            "direct_message": config["direct_message"],
+            "strip_roles": config["strip_roles"],
+            "thresholds": {
+                "warning": config["warning_points"],
+                "strike": config["strike_points"],
+                "termination": config["termination_points"],
+            },
+            "notices": payload,
+        },
+    )

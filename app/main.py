@@ -32,6 +32,7 @@ from app.routers import (
     status,
     stream,
     users,
+    waves,
     webhooks,
     whitelabel,
 )
@@ -145,6 +146,7 @@ app.include_router(moderations.router)
 app.include_router(sessions.router)
 app.include_router(panel.router)
 app.include_router(staff.router)
+app.include_router(waves.router)
 app.include_router(analytics.router)
 app.include_router(audit.router)
 app.include_router(loa.router)

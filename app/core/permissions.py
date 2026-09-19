@@ -51,6 +51,7 @@ DASHBOARD_SECTIONS: list[tuple[str, str]] = [
     ("server-overview", "Server Overview"),
     ("sessions", "Sessions"),
     ("shift-management", "Shift Management"),
+    ("shift-waves", "Shift Waves"),
     ("staff-management", "Staff Management"),
     ("verification", "Verification"),
     ("whitelabel", "Whitelabel"),
