@@ -21,6 +21,8 @@ BASE_CONFIGURATION: dict[str, Any] = {
         "channel": None,
         "loa_role": [],
         "ra_role": [],
+        "loa_mentioned_roles": [],
+        "ra_mentioned_roles": [],
     },
     "reduced_activity": {"enabled": False, "channel": None},
     "punishments": {
