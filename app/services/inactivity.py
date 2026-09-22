@@ -73,6 +73,7 @@ def serialise(document: dict) -> dict:
         "awarded_at": integer(document.get("awarded_at")),
         "seconds": integer(document.get("seconds")),
         "quota": integer(document.get("quota")),
+        "reason": text(document.get("reason")),
         "voided": document.get("voided") is True,
         "voided_by_username": text(document.get("voided_by_username")),
         "voided_at": integer(document.get("voided_at")),
