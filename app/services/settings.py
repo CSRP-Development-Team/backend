@@ -61,6 +61,7 @@ BASE_CONFIGURATION: dict[str, Any] = {
         "strike_role": None,
         "termination_role": None,
         "strip_roles": True,
+        "skip_leave": True,
         "channel": None,
         "direct_message": False,
     },

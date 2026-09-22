@@ -43,6 +43,7 @@ def _config(stored: dict) -> dict:
         "strike_role": raw.get("strike_role"),
         "termination_role": raw.get("termination_role"),
         "strip_roles": raw.get("strip_roles") is True,
+        "skip_leave": raw.get("skip_leave") is not False,
         "channel": raw.get("channel"),
         "direct_message": raw.get("direct_message") is True,
     }
@@ -130,16 +131,41 @@ async def ledger(guild_id: str) -> list[dict]:
 
 
 async def _on_leave(guild_id: str) -> set[str]:
-    """Members whose quota is already waived by approved leave."""
+    """Members whose quota is waived by approved leave that is still running.
+
+    The panel writes these documents capitalised and the bot writes them in
+    lower case, so both shapes are read. Matching only one silently excused
+    nobody who filed through the other.
+    """
     if not db.available():
         return set()
 
+    guild = int(guild_id)
+    moment = now()
     excused: set[str] = set()
-    cursor = db.loas_col().find(
-        {"Guild": int(guild_id), "Accepted": True, "Expiry": {"$gte": now()}}
-    )
+
+    cursor = db.loas_col().find({"$or": [{"Guild": guild}, {"guild_id": guild}]})
     async for entry in cursor:
-        excused.add(str(entry.get("UserID")))
+        accepted = (
+            entry.get("Accepted") is True
+            or entry.get("accepted") is True
+            or entry.get("Status") == "accepted"
+        )
+        if not accepted:
+            continue
+        if entry.get("denied") is True or entry.get("voided") is True:
+            continue
+
+        expiry = integer(
+            entry.get("Expiry") or entry.get("EndEpoch") or entry.get("expiry")
+        )
+        if expiry and expiry < moment:
+            continue
+
+        user_id = entry.get("UserID") or entry.get("user_id")
+        if user_id:
+            excused.add(str(user_id))
+
     return excused
 
 
@@ -163,7 +189,8 @@ async def _shortfalls(guild_id: str, wave: dict) -> list[dict]:
         str(entry.get("user_id")): integer(entry.get("seconds"))
         for entry in wave.get("rankings") or []
     }
-    excused = await _on_leave(guild_id)
+    config = _config(stored)
+    excused = await _on_leave(guild_id) if config["skip_leave"] else set()
 
     shortfalls = []
     for member in await discord.list_members(guild_id):
