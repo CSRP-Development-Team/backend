@@ -9,7 +9,7 @@ import logging
 from app.core import db
 from app.core.events import broker
 from app.core.util import integer, new_id, now
-from app.services import shifts as shift_service
+from app.services import discord, shifts as shift_service
 from app.services import botipc
 from app.services.shifts import active_shift
 
@@ -17,9 +17,18 @@ logger = logging.getLogger(__name__)
 
 
 async def start_shift(guild_id: str, user_id: str, shift_type: str = "Default") -> dict:
+    # The bot records who the shift belongs to by name as well as by id, and
+    # reads those fields back. Leaving them out here produced shifts it could
+    # not display.
+    member = await discord.get_member(str(guild_id), str(user_id))
+    user = (member or {}).get("user") or {}
+    username = user.get("global_name") or user.get("username") or ""
+
     document = {
         "_id": new_id(),
         "UserID": int(user_id),
+        "Username": username,
+        "Nickname": (member or {}).get("nick") or username,
         "Guild": int(guild_id),
         "Type": shift_type or "Default",
         "StartEpoch": now(),
