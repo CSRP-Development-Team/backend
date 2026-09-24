@@ -58,6 +58,11 @@ async def panel_start_shift(context: Guild, body: dict = Body(default_factory=di
     if shift_type not in allowed:
         return JSONResponse({"message": "That shift type no longer exists."}, status_code=400)
 
+    if not await shift_service.may_use(context.guild_id, context.discord_id, stored, shift_type):
+        return JSONResponse(
+            {"message": "You do not have access to this shift type."}, status_code=403
+        )
+
     document = await start_shift(context.guild_id, context.discord_id, shift_type)
     return {"ok": True, "ID": str(document["_id"])}
 

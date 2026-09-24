@@ -379,11 +379,18 @@ async def user_roles(context: Guild, user_id: str = Path()) -> dict:
 
 @router.get("/{guild_id}/GetServerShiftTypes")
 async def shift_types(context: Guild) -> dict:
+    # Only the types this member may actually start, so the panel cannot offer
+    # one that the start would then refuse.
     stored = await settings_service.load(context.guild_id)
-    types = (stored.get("shift_types") or {}).get("types") or []
+    names = shift_service.type_names(stored)
 
-    names = [text(entry.get("name")) for entry in types if isinstance(entry, dict) and entry.get("name")]
-    return {"ShiftTypes": names or ["Default"]}
+    allowed = [
+        name
+        for name in names
+        if await shift_service.may_use(context.guild_id, context.discord_id, stored, name)
+    ]
+
+    return {"ShiftTypes": allowed or (["Default"] if not names else [])}
 
 
 @router.post("/{guild_id}/AddTime/{shift_id}")
@@ -428,7 +435,15 @@ async def force_start_shift(context: Guild, user_id: str = Path(), body: dict = 
 
     from app.services.panel_actions import start_shift
 
-    document = await start_shift(context.guild_id, user_id, text(body.get("type"), "Default"))
+    shift_type = text(body.get("type"), "Default")
+    stored = await settings_service.load(context.guild_id)
+    if not await shift_service.may_use(context.guild_id, user_id, stored, shift_type):
+        return JSONResponse(
+            {"message": "This individual does not have access to this shift type."},
+            status_code=403,
+        )
+
+    document = await start_shift(context.guild_id, user_id, shift_type)
     await record(
         context.guild_id, context.discord_id, context.username, context.level,
         "Force started a shift", f"/dashboard/{SECTION}", {"user_id": user_id},

@@ -1,5 +1,6 @@
 """Shared helpers for reading the bot's `shift_management` documents."""
 
+import logging
 from typing import Any
 
 from bson import ObjectId
@@ -7,6 +8,8 @@ from bson.errors import InvalidId
 
 from app.core import db
 from app.core.util import integer, num, text
+
+logger = logging.getLogger(__name__)
 
 
 def elapsed(document: dict) -> int:
@@ -115,3 +118,53 @@ async def find(guild_id: str, **query: Any) -> list[dict]:
         return []
     cursor = db.shifts_col().find({"Guild": int(guild_id), **query})
     return await cursor.to_list(length=None)
+
+def type_names(stored: dict) -> list[str]:
+    """Every configured shift type, in the order they were configured."""
+    return [
+        text(entry.get("name"))
+        for entry in (stored.get("shift_types") or {}).get("types") or []
+        if isinstance(entry, dict) and entry.get("name")
+    ]
+
+
+def access_roles(stored: dict, name: str) -> set[str]:
+    """Roles a shift type is restricted to. Empty means anybody may use it.
+
+    Ids are compared as strings because the panel and the bot have disagreed
+    about whether these are stored as numbers.
+    """
+    wanted = text(name).lower()
+
+    for entry in (stored.get("shift_types") or {}).get("types") or []:
+        if not isinstance(entry, dict):
+            continue
+        if text(entry.get("name")).lower() != wanted:
+            continue
+        return {str(role) for role in entry.get("access_roles") or [] if role}
+
+    return set()
+
+
+async def may_use(guild_id: str, user_id: str, stored: dict, name: str) -> bool:
+    """Whether this member holds a role the shift type is restricted to.
+
+    An unrestricted type is open to everybody. A restricted one is refused when
+    the member cannot be read, the same way the bot refuses it, because letting
+    a lookup failure grant access is the wrong way to fail.
+    """
+    from app.services import discord
+
+    allowed = access_roles(stored, name)
+    if not allowed:
+        return True
+
+    member = await discord.get_member(str(guild_id), str(user_id))
+    if not member:
+        logger.warning(
+            "shift type %r refused for %s: member could not be read", name, user_id
+        )
+        return False
+
+    held = {str(role) for role in member.get("roles") or []}
+    return bool(held & allowed)
