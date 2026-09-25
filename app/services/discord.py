@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any
 
@@ -13,6 +14,7 @@ _guild_cache: TtlCache[dict] = TtlCache(ttl=600)
 _roles_cache: TtlCache[list[dict]] = TtlCache(ttl=600)
 _channels_cache: TtlCache[list[dict]] = TtlCache(ttl=600)
 _member_cache: TtlCache[dict] = TtlCache(ttl=120)
+_members_cache: TtlCache[list[dict]] = TtlCache(ttl=300)
 _user_cache: TtlCache[dict] = TtlCache(ttl=3600)
 _bot_cache: TtlCache[dict] = TtlCache(ttl=1800)
 _bot_guilds: TtlCache[list[str]] = TtlCache(ttl=300)
@@ -106,9 +108,81 @@ async def search_members(guild_id: str, query: str, limit: int = 25) -> list[dic
     return result or []
 
 
-async def list_members(guild_id: str, limit: int = 1000) -> list[dict]:
-    result = await _get(f"/guilds/{guild_id}/members", params={"limit": limit})
-    return result or []
+async def _get_page(path: str, params: dict) -> Any:
+    """One page of a paginated walk, waiting out a rate limit rather than failing.
+
+    `_get` gives up on a 429, which is right for a single request answering a
+    page view but wrong partway through a walk: it would throw away every page
+    already fetched and report the whole list as missing.
+    """
+    for _ in range(3):
+        if not configured():
+            return None
+        try:
+            response = await _client().get(path, headers=_bot_headers(), params=params)
+        except httpx.HTTPError as exc:
+            logger.warning("discord GET %s failed: %s", path, exc)
+            return None
+
+        if response.status_code == 429:
+            try:
+                wait = float(response.json().get("retry_after", 1))
+            except (ValueError, AttributeError):
+                wait = 1.0
+            await asyncio.sleep(min(max(wait, 0.5), 10))
+            continue
+
+        if response.status_code >= 400:
+            logger.warning("discord GET %s responded %s", path, response.status_code)
+            return None
+        return response.json()
+
+    logger.warning("discord GET %s still rate limited, giving up", path)
+    return None
+
+
+async def list_members(guild_id: str) -> list[dict]:
+    """Every member of the guild.
+
+    Discord returns members a thousand at a time in user id order, so a single
+    request only ever sees the thousand oldest accounts. On a large server that
+    is a small fraction of it, and anybody outside that slice silently read as
+    unknown with no roles.
+
+    Cached and single-flighted, because a walk of a large guild is a couple of
+    dozen requests and several callers want it at once when a wave closes. A
+    failed refresh keeps serving the previous list rather than an empty one.
+    """
+    key = str(guild_id)
+    cached = _members_cache.get(key)
+    if cached is not None:
+        return cached
+
+    async def load() -> list[dict] | None:
+        members: list[dict] = []
+        after = "0"
+        while True:
+            page = await _get_page(
+                f"/guilds/{guild_id}/members", {"limit": 1000, "after": after}
+            )
+            if page is None:
+                return None
+            if not page:
+                break
+            members.extend(page)
+            if len(page) < 1000:
+                break
+            after = str((page[-1].get("user") or {}).get("id", ""))
+            if not after:
+                break
+        return members
+
+    fetched = await _members_cache.dedupe(key, load)
+    if fetched is None:
+        return _members_cache.stale(key) or []
+
+    _members_cache.set(key, fetched)
+    return fetched
 
 
 async def get_bot_profile() -> dict | None:
