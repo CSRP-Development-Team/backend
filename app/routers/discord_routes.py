@@ -24,6 +24,7 @@ async def user_avatars(body: list[str]) -> dict:
                 {
                     "id": str(discord_id),
                     "username": profile.get("global_name") or profile.get("username") or "unknown",
+                    "handle": profile.get("username") or "",
                     "avatar_url": discord.avatar_url(str(discord_id), profile.get("avatar")),
                 }
             )
@@ -32,6 +33,7 @@ async def user_avatars(body: list[str]) -> dict:
                 {
                     "id": str(discord_id),
                     "username": "unknown",
+                    "handle": "",
                     "avatar_url": discord.default_avatar(str(discord_id)),
                 }
             )
