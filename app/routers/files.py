@@ -2,7 +2,7 @@ import logging
 import mimetypes
 import secrets
 
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
 from app import config
@@ -68,8 +68,16 @@ async def upload(user: CurrentUser, file: UploadFile = File(...)):
 
 
 @router.get("/FileProxy/{name}")
-async def serve(name: str):
+async def serve(name: str, download: str = Query(default="")):
+    """Serves an upload, as a download when asked, under a name the caller chose.
+
+    The stored name is random, so without one the saved file would be called
+    something like `1aZ5LVOngePKKxAiSUg9RA.mp4`. The requested name is reduced
+    to plain characters and always keeps the stored file's own extension, so it
+    cannot pass itself off as another kind of file.
+    """
     import os
+    import re
 
     if "/" in name or "\\" in name or name.startswith("."):
         return JSONResponse({"message": "Not found."}, status_code=404)
@@ -78,4 +86,9 @@ async def serve(name: str):
     if not os.path.isfile(path):
         return JSONResponse({"message": "Not found."}, status_code=404)
 
-    return FileResponse(path)
+    if not download:
+        return FileResponse(path)
+
+    extension = os.path.splitext(name)[1].lower()
+    stem = os.path.splitext(re.sub(r"[^\w .-]+", "", download).strip(" .")[:80])[0] or "proof"
+    return FileResponse(path, filename=f"{stem}{extension}")
