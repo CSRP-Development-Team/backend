@@ -199,3 +199,26 @@ async def terminate_inactivity_member(context: Guild, user_id: str = Path()):
     )
 
     return {"ok": True, "notice": notice}
+
+
+@router.post("/{guild_id}/ReinstateInactivityMember/{user_id}")
+async def reinstate_inactivity_member(context: Guild, user_id: str = Path()):
+    context.require(permissions.MANAGEMENT, permissions.manage_key(SECTION))
+
+    if not user_id.isdigit():
+        return JSONResponse({"message": "That member could not be read."}, status_code=400)
+
+    notice, refusal = await inactivity_service.reinstate(
+        context.guild_id, user_id, context.discord_id, context.username, context.level
+    )
+    if not notice:
+        return JSONResponse({"message": refusal}, status_code=403)
+
+    broker.publish(context.guild_id, "shiftWave", {"reinstated": user_id})
+    await record(
+        context.guild_id, context.discord_id, context.username, context.level,
+        "Reinstated a member terminated for inactivity", f"/dashboard/{SECTION}/inactivity",
+        {"member": notice.get("username"), "roles": len(notice.get("restore_roles") or [])},
+    )
+
+    return {"ok": True, "notice": notice}

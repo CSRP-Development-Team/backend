@@ -131,6 +131,20 @@ def may_terminate(actor_level: int, target_level: int) -> str:
     return ""
 
 
+def may_reinstate(actor_level: int, target_level: int) -> str:
+    """Why this person may not reinstate that one, or an empty string if they may.
+
+    Restoring an admin or a manager hands their roles back, so it takes
+    management. Unlike termination, management can reinstate management,
+    since an automatic termination can reach them.
+    """
+    if target_level >= permissions.ADMINISTRATOR and actor_level < permissions.MANAGEMENT:
+        return "Only management can reinstate an admin or a manager."
+    if actor_level < permissions.ADMINISTRATOR:
+        return "Only admins and management can reinstate members."
+    return ""
+
+
 def _staff_role_ids(stored: dict) -> set[str]:
     shift_settings = stored.get("shift_management") or {}
     staff_settings = stored.get("staff_management") or {}
@@ -183,8 +197,28 @@ async def ledger(guild_id: str, actor_level: int = 0) -> list[dict]:
         if not entry["username"]:
             entry["username"] = text(document.get("username"))
 
-    roster = await _roster(guild_id, stored, sorted(grouped))
+    terminated: dict[str, dict] = {}
+    if db.available():
+        cursor = db.inactivity_terminations_col().find({"guild_id": str(guild_id)})
+        async for record in cursor:
+            terminated[str(record.get("user_id"))] = record
+
+    roster = await _roster(guild_id, stored, sorted(set(grouped) | set(terminated)))
     staff = _staff_role_ids(stored)
+
+    # Somebody given back a role their termination took off has been
+    # reinstated by hand in Discord. Tier roles do not count, since holding the
+    # strike role again says nothing about being staff again. A termination
+    # that removed nothing leaves nothing to notice, so those wait for the
+    # Reinstate button.
+    tier_roles = {str(config[f"{tier}_role"]) for tier in TIERS if config.get(f"{tier}_role")}
+    for user_id, record in list(terminated.items()):
+        member = roster.get(user_id)
+        restorable = {str(role) for role in record.get("removed_roles") or []} - tier_roles
+        if member and restorable & set(member.get("roles") or []):
+            await db.inactivity_terminations_col().delete_one({"_id": record["_id"]})
+            del terminated[user_id]
+            logger.info("member %s in guild %s was reinstated by hand", user_id, guild_id)
 
     for user_id, member in roster.items():
         if not staff & set(member.get("roles") or []):
@@ -199,11 +233,22 @@ async def ledger(guild_id: str, actor_level: int = 0) -> list[dict]:
             },
         )
 
-    terminated: dict[str, dict] = {}
-    if db.available():
-        cursor = db.inactivity_terminations_col().find({"guild_id": str(guild_id)})
-        async for record in cursor:
-            terminated[str(record.get("user_id"))] = record
+    # A terminated member has usually lost the roles that put them on the
+    # roster, and may hold no points, so they are kept on it explicitly.
+    for user_id, record in terminated.items():
+        member = roster.get(user_id) or {}
+        grouped.setdefault(
+            user_id,
+            {
+                "user_id": user_id,
+                "username": text(record.get("username"))
+                or member.get("global_name")
+                or member.get("username")
+                or "",
+                "points": 0,
+                "history": [],
+            },
+        )
 
     rows = []
     for entry in grouped.values():
@@ -216,6 +261,17 @@ async def ledger(guild_id: str, actor_level: int = 0) -> list[dict]:
             else 0
         )
         refusal = may_terminate(actor_level, target_level)
+        # Records made before the level was stored fall back to the member's
+        # current level, the same way the reinstate action itself does.
+        recorded_level = (record or {}).get("level")
+        reinstate_refusal = (
+            may_reinstate(
+                actor_level,
+                integer(recorded_level) if recorded_level is not None else target_level,
+            )
+            if record
+            else ""
+        )
         rows.append(
             {
                 **entry,
@@ -229,6 +285,8 @@ async def ledger(guild_id: str, actor_level: int = 0) -> list[dict]:
                 "terminated_at": integer((record or {}).get("terminated_at")),
                 "terminated_by_username": text((record or {}).get("terminated_by_username")),
                 "terminated_manually": (record or {}).get("manual") is True,
+                "can_reinstate": bool(record) and not reinstate_refusal,
+                "reinstate_reason": reinstate_refusal,
             }
         )
 
@@ -393,7 +451,14 @@ async def award(guild_id: str, wave: dict) -> list[dict]:
         changed = tier != previous_tier or newly_eligible
 
         if tier == "termination" and changed:
-            await _record_termination(guild_id, user_id, entry["username"], after, manual=False)
+            await _record_termination(
+                guild_id,
+                user_id,
+                entry["username"],
+                after,
+                manual=False,
+                level=await permissions.level_for(guild_id, user_id),
+            )
 
         notices.append(
             {
@@ -412,7 +477,7 @@ async def award(guild_id: str, wave: dict) -> list[dict]:
             guild_id,
             wave.get("number"),
         )
-        await _notify(guild_id, config, notices)
+        await _remember_removed(guild_id, await _notify(guild_id, config, notices))
 
     return notices
 
@@ -471,6 +536,7 @@ async def _record_termination(
     manual: bool,
     by_id: str = "",
     by_username: str = "",
+    level: int = 0,
 ) -> None:
     await db.inactivity_terminations_col().update_one(
         {"guild_id": str(guild_id), "user_id": str(user_id)},
@@ -485,10 +551,21 @@ async def _record_termination(
                 "terminated_by": str(by_id),
                 "terminated_by_username": by_username,
                 "terminated_at": now(),
+                "level": level,
+                "removed_roles": [],
             }
         },
         upsert=True,
     )
+
+
+async def _remember_removed(guild_id: str, removed: dict[str, list[str]]) -> None:
+    """Keep the roles each termination actually took off, so they can go back."""
+    for user_id, roles in removed.items():
+        await db.inactivity_terminations_col().update_one(
+            {"guild_id": str(guild_id), "user_id": str(user_id)},
+            {"$set": {"removed_roles": [str(role) for role in roles]}},
+        )
 
 
 async def terminate(
@@ -507,7 +584,8 @@ async def terminate(
         return None, "The ledger is unavailable right now, try again shortly."
 
     permissions.forget_level(guild_id, user_id)
-    refusal = may_terminate(actor_level, await permissions.level_for(guild_id, user_id))
+    target_level = await permissions.level_for(guild_id, user_id)
+    refusal = may_terminate(actor_level, target_level)
     if refusal:
         return None, refusal
 
@@ -531,7 +609,14 @@ async def terminate(
 
     points = await _active_count(guild_id, user_id)
     await _record_termination(
-        guild_id, user_id, username, points, manual=True, by_id=by_id, by_username=by_username
+        guild_id,
+        user_id,
+        username,
+        points,
+        manual=True,
+        by_id=by_id,
+        by_username=by_username,
+        level=target_level,
     )
 
     notice = {
@@ -543,12 +628,64 @@ async def terminate(
         "manual": True,
         "terminated_by_username": by_username,
     }
+    await _remember_removed(guild_id, await _notify(guild_id, config, [notice]))
+    return notice, ""
+
+
+async def reinstate(
+    guild_id: str, user_id: str, by_id: str, by_username: str, actor_level: int
+) -> tuple[dict | None, str]:
+    """Undo a termination: put back what it removed and lift the record.
+
+    Points are kept. Whether this person may reinstate that one is judged by
+    the level the member held when terminated, not by what they hold now,
+    because a termination can strip every staff role and leave an admin
+    looking like nobody, which would let any admin restore another admin.
+    """
+    if not db.available():
+        return None, "The ledger is unavailable right now, try again shortly."
+
+    record = await db.inactivity_terminations_col().find_one(
+        {"guild_id": str(guild_id), "user_id": str(user_id)}
+    )
+    if not record:
+        return None, "That member is not terminated."
+
+    level = record.get("level")
+    if level is None:
+        level = await permissions.level_for(guild_id, user_id)
+
+    refusal = may_reinstate(actor_level, integer(level))
+    if refusal:
+        return None, refusal
+
+    stored = await settings_service.load(guild_id)
+    config = _config(stored)
+
+    notice = {
+        "user_id": str(user_id),
+        "username": text(record.get("username")) or "Unknown member",
+        "points": await _active_count(guild_id, user_id),
+        "tier": "",
+        "tier_changed": True,
+        "reinstate": True,
+        "restore_roles": record.get("removed_roles") or [],
+        "by_username": by_username,
+    }
+
+    await db.inactivity_terminations_col().delete_one({"_id": record["_id"]})
     await _notify(guild_id, config, [notice])
     return notice, ""
 
 
-async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool = False) -> None:
-    """Hand the notices to the bot so it can move roles and announce."""
+async def _notify(
+    guild_id: str, config: dict, notices: list[dict], voided: bool = False
+) -> dict[str, list[str]]:
+    """Hand the notices to the bot so it can move roles and announce.
+
+    Returns the roles each terminated member actually lost, as the bot reports
+    them, keyed by user id.
+    """
     from app.services import botipc
 
     payload = []
@@ -556,6 +693,7 @@ async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool
         if not str(notice.get("user_id", "")).isdigit():
             continue
 
+        reinstating = notice.get("reinstate") is True
         payload.append(
             {
                 "user_id": int(notice["user_id"]),
@@ -569,8 +707,15 @@ async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool
                 "manual": notice.get("manual") is True,
                 "eligible": notice.get("eligible") is True,
                 "terminated_by_username": text(notice.get("terminated_by_username")),
-                "role": _role_for(notice.get("tier") or "", config),
-                "clear_roles": [
+                "reinstate": reinstating,
+                "restore_roles": [str(role) for role in notice.get("restore_roles") or []],
+                "by_username": text(notice.get("by_username")),
+                "role": None if reinstating else _role_for(notice.get("tier") or "", config),
+                "clear_roles": (
+                    [config["termination_role"]] if config["termination_role"] else []
+                )
+                if reinstating
+                else [
                     _role_for(tier, config)
                     for tier in TIERS
                     if tier != (notice.get("tier") or "") and _role_for(tier, config)
@@ -579,9 +724,9 @@ async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool
         )
 
     if not payload:
-        return
+        return {}
 
-    await botipc.notify(
+    status, body = await botipc.post(
         "/inactivity_notice",
         {
             "guild_id": int(guild_id),
@@ -598,3 +743,8 @@ async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool
             "notices": payload,
         },
     )
+    if status != 200:
+        return {}
+
+    removed = body.get("removed") or {}
+    return {str(key): list(value) for key, value in removed.items() if isinstance(value, list)}
