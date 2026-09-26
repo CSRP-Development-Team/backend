@@ -8,7 +8,7 @@ from app.core.audit import record
 from app.core.auth import Guild
 from app.core.events import broker
 from app.core.util import integer, now
-from app.services import inactivity as inactivity_service, shifts as shift_service, waves as wave_service
+from app.services import botipc, inactivity as inactivity_service, shifts as shift_service, waves as wave_service
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,20 @@ async def get_wave(context: Guild, wave_id: str = Path()) -> dict:
             "staff_count": len(rankings),
         }
 
-    return wave_service.detail(document)
+    detail = wave_service.detail(document)
+
+    # A closed wave keeps the names it was frozen with, but pictures change, so
+    # they are read fresh. Waves frozen before pictures were stored have none.
+    rankings = detail.get("rankings") or []
+    profiles = await botipc.member_profiles(
+        context.guild_id, user_ids=[str(entry.get("user_id")) for entry in rankings]
+    )
+    for entry in rankings:
+        found = (profiles or {}).get(str(entry.get("user_id"))) or {}
+        if found.get("avatar_url"):
+            entry["avatar_url"] = found["avatar_url"]
+
+    return detail
 
 
 @router.post("/{guild_id}/ScheduleShiftWave")
@@ -140,7 +153,7 @@ async def delete_wave(context: Guild, wave_id: str = Path()):
 async def inactivity_points(context: Guild) -> dict:
     context.require(permissions.MANAGEMENT, permissions.view_key(SECTION))
 
-    return {"members": await inactivity_service.ledger(context.guild_id)}
+    return {"members": await inactivity_service.ledger(context.guild_id, context.level)}
 
 
 @router.post("/{guild_id}/VoidInactivityPoint/{point_id}")
@@ -159,6 +172,29 @@ async def void_inactivity_point(context: Guild, point_id: str = Path()):
     await record(
         context.guild_id, context.discord_id, context.username, context.level,
         "Voided an inactivity point", f"/dashboard/{SECTION}/inactivity",
+        {"member": notice.get("username"), "points": notice.get("points")},
+    )
+
+    return {"ok": True, "notice": notice}
+
+
+@router.post("/{guild_id}/TerminateInactivityMember/{user_id}")
+async def terminate_inactivity_member(context: Guild, user_id: str = Path()):
+    context.require(permissions.MANAGEMENT, permissions.manage_key(SECTION))
+
+    if not user_id.isdigit():
+        return JSONResponse({"message": "That member could not be read."}, status_code=400)
+
+    notice, refusal = await inactivity_service.terminate(
+        context.guild_id, user_id, context.discord_id, context.username, context.level
+    )
+    if not notice:
+        return JSONResponse({"message": refusal}, status_code=403)
+
+    broker.publish(context.guild_id, "shiftWave", {"terminated": user_id})
+    await record(
+        context.guild_id, context.discord_id, context.username, context.level,
+        "Terminated a member for inactivity", f"/dashboard/{SECTION}/inactivity",
         {"member": notice.get("username"), "points": notice.get("points")},
     )
 

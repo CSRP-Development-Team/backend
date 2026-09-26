@@ -166,6 +166,38 @@ async def _staff_roles(guild_id: str) -> dict[str, list[int]]:
     }
 
 
+async def level_from_roles(guild_id: str, user_id: str, member_roles: Any) -> int:
+    """The level a member holds given their roles, without fetching the member.
+
+    Split out of `level_for` so a caller that already has roles for many
+    members, such as the ledger, does not look each of them up again.
+    """
+    guild = await discord.get_guild(guild_id)
+    if guild and str(guild.get("owner_id", "")) == str(user_id):
+        return MANAGEMENT
+
+    held = {int(entry) for entry in member_roles or [] if str(entry).isdigit()}
+
+    for role in await discord.get_roles(guild_id):
+        if int(role.get("id", 0)) not in held:
+            continue
+        try:
+            permissions = int(role.get("permissions", 0))
+        except (TypeError, ValueError):
+            permissions = 0
+        if permissions & ELEVATED:
+            return MANAGEMENT
+
+    configured = await _staff_roles(guild_id)
+    if held & set(configured["management"]):
+        return MANAGEMENT
+    if held & set(configured["admin"]):
+        return ADMINISTRATOR
+    if held & set(configured["staff"]):
+        return MODERATOR
+    return 0
+
+
 async def level_for(guild_id: str, user_id: str) -> int:
     """Numeric permission level of a member in a guild, 0 when they are not staff."""
 
@@ -183,27 +215,7 @@ async def level_for(guild_id: str, user_id: str) -> int:
         if member is None:
             return 0
 
-        member_roles = {int(entry) for entry in member.get("roles", []) if str(entry).isdigit()}
-
-        roles = await discord.get_roles(guild_id)
-        for role in roles:
-            if int(role.get("id", 0)) not in member_roles:
-                continue
-            try:
-                permissions = int(role.get("permissions", 0))
-            except (TypeError, ValueError):
-                permissions = 0
-            if permissions & ELEVATED:
-                return MANAGEMENT
-
-        configured = await _staff_roles(guild_id)
-        if member_roles & set(configured["management"]):
-            return MANAGEMENT
-        if member_roles & set(configured["admin"]):
-            return ADMINISTRATOR
-        if member_roles & set(configured["staff"]):
-            return MODERATOR
-        return 0
+        return await level_from_roles(guild_id, user_id, member.get("roles", []))
 
     level = await _levels.dedupe(key, load)
     _levels.set(key, level)

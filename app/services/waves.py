@@ -164,24 +164,41 @@ async def rank(guild_id: str, documents: list[dict]) -> list[dict]:
 
     roles: dict[str, set[str]] = {}
     names: dict[str, tuple[str, str]] = {}
+    pictures: dict[str, tuple[str, str]] = {}
 
-    for member in await discord.list_members(guild_id):
-        user = member.get("user") or {}
-        user_id = str(user.get("id", ""))
-        if not user_id:
-            continue
+    # The bot answers from its own member cache in a fraction of a second. The
+    # Discord API walk is the fallback for when it cannot, and is tens of
+    # seconds on a large server.
+    from app.services import botipc
 
-        roles[user_id] = {str(entry) for entry in member.get("roles") or []}
-        names[user_id] = (
-            user.get("global_name") or user.get("username") or "",
-            member.get("nick") or "",
-        )
+    profiles = await botipc.member_profiles(guild_id, user_ids=sorted(tally))
+    if profiles is not None:
+        for user_id, member in profiles.items():
+            roles[user_id] = {str(entry) for entry in member.get("roles") or []}
+            names[user_id] = (
+                member.get("global_name") or member.get("username") or "",
+                member.get("nick") or "",
+            )
+            pictures[user_id] = (member.get("username") or "", member.get("avatar_url") or "")
+    else:
+        for member in await discord.list_members(guild_id):
+            user = member.get("user") or {}
+            user_id = str(user.get("id", ""))
+            if not user_id:
+                continue
+
+            roles[user_id] = {str(entry) for entry in member.get("roles") or []}
+            names[user_id] = (
+                user.get("global_name") or user.get("username") or "",
+                member.get("nick") or "",
+            )
 
     ranked = []
     for user_id, entry in tally.items():
         quota = quota_service.resolve(shift_settings, roles.get(user_id, set()))
 
         username, nickname = names.get(user_id, ("", ""))
+        handle, avatar_url = pictures.get(user_id, ("", ""))
         shifts_logged = entry["shifts"]
 
         ranked.append(
@@ -189,6 +206,8 @@ async def rank(guild_id: str, documents: list[dict]) -> list[dict]:
                 **entry,
                 "username": username or "Unknown member",
                 "nickname": nickname,
+                "handle": handle,
+                "avatar_url": avatar_url,
                 "average": entry["seconds"] // shifts_logged if shifts_logged else 0,
                 "quota": quota,
                 "met_quota": entry["seconds"] >= quota,

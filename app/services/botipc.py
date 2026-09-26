@@ -54,6 +54,29 @@ async def get(path: str, params: dict | None = None) -> tuple[int, dict]:
     return await call("GET", path, None, params)
 
 
+async def member_profiles(
+    guild_id: str, role_ids: list[str] | None = None, user_ids: list[str] | None = None
+) -> dict[str, dict] | None:
+    """Profiles for members by role or by id, from the bot's member cache.
+
+    Returns None if the bot could not answer, so a caller can tell an outage
+    from nobody matching.
+    """
+    status, body = await post(
+        "/role_members",
+        {
+            "guild_id": int(guild_id),
+            "role_ids": sorted(role_ids or []),
+            "user_ids": sorted(user_ids or []),
+        },
+    )
+    if status != 200:
+        logger.warning("member profiles for guild %s unavailable: %s", guild_id, status)
+        return None
+
+    return {str(entry.get("id")): entry for entry in body.get("members") or [] if entry.get("id")}
+
+
 async def notify(path: str, payload: Any = None) -> bool:
     """Best effort push; failures never block the panel action that caused it."""
     status, _ = await post(path, payload)

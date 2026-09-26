@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Path
 
 from app.core.auth import Guild
@@ -16,14 +18,26 @@ async def bot_profile() -> dict:
 
 @router.post("/Discord/UserAvatarsWithUsername")
 async def user_avatars(body: list[str]) -> dict:
+    # Looked up a few at a time. One at a time took longer than the panel waits
+    # for a ledger's worth of people, so it fell back to default pictures until
+    # the cache caught up; all at once trips Discord's rate limit instead.
+    gate = asyncio.Semaphore(5)
+
+    async def lookup(discord_id: str) -> dict | None:
+        async with gate:
+            return await discord.get_user(discord_id)
+
+    wanted = [str(entry) for entry in body[:100]]
+    profiles = await asyncio.gather(*(lookup(entry) for entry in wanted))
+
     avatars = []
-    for discord_id in body[:100]:
-        profile = await discord.get_user(str(discord_id))
+    for discord_id, profile in zip(wanted, profiles):
         if profile:
             avatars.append(
                 {
                     "id": str(discord_id),
                     "username": profile.get("global_name") or profile.get("username") or "unknown",
+                    "handle": profile.get("username") or "",
                     "avatar_url": discord.avatar_url(str(discord_id), profile.get("avatar")),
                 }
             )
@@ -32,6 +46,7 @@ async def user_avatars(body: list[str]) -> dict:
                 {
                     "id": str(discord_id),
                     "username": "unknown",
+                    "handle": "",
                     "avatar_url": discord.default_avatar(str(discord_id)),
                 }
             )
