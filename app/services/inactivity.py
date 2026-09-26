@@ -115,8 +115,39 @@ async def _active_count(guild_id: str, user_id: str) -> int:
     )
 
 
+def _staff_role_ids(stored: dict) -> set[str]:
+    shift_settings = stored.get("shift_management") or {}
+    staff_settings = stored.get("staff_management") or {}
+
+    roles = {str(entry) for entry in shift_settings.get("role") or []}
+    roles |= {str(entry) for entry in staff_settings.get("role") or []}
+    return roles
+
+
+async def _roster(guild_id: str, stored: dict, holders: list[str]) -> dict[str, dict]:
+    """Current staff with their profiles, from the bot's own member cache.
+
+    Asking the bot is a fraction of a second. Paging the whole guild over the
+    Discord API for the same few dozen people is tens of seconds, and looking
+    each profile up again afterwards is what left the ledger drawing default
+    pictures until the lookups caught up. An empty roster is survivable: the
+    ledger falls back to the people holding points.
+    """
+    from app.services import botipc
+
+    found = await botipc.member_profiles(
+        guild_id, role_ids=sorted(_staff_role_ids(stored)), user_ids=holders
+    )
+    return found or {}
+
+
 async def ledger(guild_id: str) -> list[dict]:
-    """Every member holding points, worst first, with their tier."""
+    """Every current staff member, worst first, with their tier.
+
+    Staff holding no points are included as clear, so the ledger shows who is
+    in good standing as well as who is not. Anybody holding points who is no
+    longer staff stays on it, since their history still matters.
+    """
     stored = await settings_service.load(guild_id)
     config = _config(stored)
 
@@ -136,6 +167,22 @@ async def ledger(guild_id: str) -> list[dict]:
         if not entry["username"]:
             entry["username"] = text(document.get("username"))
 
+    roster = await _roster(guild_id, stored, sorted(grouped))
+    staff = _staff_role_ids(stored)
+
+    for user_id, member in roster.items():
+        if not staff & set(member.get("roles") or []):
+            continue
+        grouped.setdefault(
+            user_id,
+            {
+                "user_id": user_id,
+                "username": member.get("global_name") or member.get("username") or "",
+                "points": 0,
+                "history": [],
+            },
+        )
+
     terminated: dict[str, dict] = {}
     if db.available():
         cursor = db.inactivity_terminations_col().find({"guild_id": str(guild_id)})
@@ -146,9 +193,12 @@ async def ledger(guild_id: str) -> list[dict]:
     for entry in grouped.values():
         raw = tier_for(entry["points"], config)
         record = terminated.get(entry["user_id"])
+        member = roster.get(entry["user_id"]) or {}
         rows.append(
             {
                 **entry,
+                "handle": member.get("username") or "",
+                "avatar_url": member.get("avatar_url") or "",
                 "tier": effective_tier(raw, config),
                 "eligible": raw == "termination" and not config["auto_terminate"] and not record,
                 "terminated": bool(record),
@@ -158,7 +208,7 @@ async def ledger(guild_id: str) -> list[dict]:
             }
         )
 
-    rows.sort(key=lambda entry: entry["points"], reverse=True)
+    rows.sort(key=lambda entry: (-entry["points"], (entry.get("handle") or entry["username"]).lower()))
     return rows
 
 

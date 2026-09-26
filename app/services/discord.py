@@ -98,7 +98,7 @@ def forget_member(guild_id: str, user_id: str) -> None:
 
 
 async def get_user(user_id: str) -> dict | None:
-    return await _user_cache.fetch(user_id, lambda: _get(f"/users/{user_id}"))
+    return await _user_cache.fetch(user_id, lambda: _get_waiting(f"/users/{user_id}"))
 
 
 async def search_members(guild_id: str, query: str, limit: int = 25) -> list[dict]:
@@ -108,18 +108,19 @@ async def search_members(guild_id: str, query: str, limit: int = 25) -> list[dic
     return result or []
 
 
-async def _get_page(path: str, params: dict) -> Any:
-    """One page of a paginated walk, waiting out a rate limit rather than failing.
+async def _get_waiting(path: str, params: dict | None = None) -> Any:
+    """A GET that waits out a rate limit rather than failing.
 
     `_get` gives up on a 429, which is right for a single request answering a
-    page view but wrong partway through a walk: it would throw away every page
-    already fetched and report the whole list as missing.
+    page view but wrong for a batch: partway through a member walk it throws
+    away every page already fetched, and in a batch of profile lookups it
+    silently drops whoever hit the limit.
     """
     for _ in range(3):
         if not configured():
             return None
         try:
-            response = await _client().get(path, headers=_bot_headers(), params=params)
+            response = await _client().get(path, headers=_bot_headers(), params=params or {})
         except httpx.HTTPError as exc:
             logger.warning("discord GET %s failed: %s", path, exc)
             return None
@@ -162,7 +163,7 @@ async def list_members(guild_id: str) -> list[dict]:
         members: list[dict] = []
         after = "0"
         while True:
-            page = await _get_page(
+            page = await _get_waiting(
                 f"/guilds/{guild_id}/members", {"limit": 1000, "after": after}
             )
             if page is None:
