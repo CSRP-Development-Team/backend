@@ -14,7 +14,12 @@ logger = logging.getLogger(__name__)
 
 # ER:LC serves every read from one `/server` route with boolean flags, so the
 # whole snapshot is fetched in a single request and shared by every accessor.
-SNAPSHOT_TTL = 15.0
+#
+# Five seconds because ER:LC itself only refreshes positions every five to
+# seven, so anything shorter re-sends the same dots. At one request per five
+# seconds this is six of the hundred requests a thirty second window allows,
+# and the limit is per IP, shared with the bot.
+SNAPSHOT_TTL = 5.0
 
 _snapshot: TtlCache[tuple[int, dict]] = TtlCache(ttl=SNAPSHOT_TTL)
 _keys: TtlCache[str] = TtlCache(ttl=60)
@@ -105,6 +110,15 @@ def _note_headers(name: str, response: httpx.Response) -> None:
     except (TypeError, ValueError):
         reset = 0.0
     bucket.reset_at = reset
+
+    if response.status_code >= 500 and response.headers.get("Retry-After"):
+        # ER:LC sends Retry-After with some outages too. Honouring it matters
+        # more the more often we poll: otherwise every refresh during the
+        # outage is another request into a service that asked us to wait.
+        wait = min(_retry_after(response), 120.0)
+        bucket.blocked_until = time.monotonic() + wait
+        logger.warning("PRC %s answered %s, holding for %.1fs", name, response.status_code, wait)
+        return
 
     if response.status_code != 429:
         # Nothing left in the window, so hold off until it rolls over rather
