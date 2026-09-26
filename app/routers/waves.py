@@ -153,7 +153,7 @@ async def delete_wave(context: Guild, wave_id: str = Path()):
 async def inactivity_points(context: Guild) -> dict:
     context.require(permissions.MANAGEMENT, permissions.view_key(SECTION))
 
-    return {"members": await inactivity_service.ledger(context.guild_id)}
+    return {"members": await inactivity_service.ledger(context.guild_id, context.level)}
 
 
 @router.post("/{guild_id}/VoidInactivityPoint/{point_id}")
@@ -185,11 +185,11 @@ async def terminate_inactivity_member(context: Guild, user_id: str = Path()):
     if not user_id.isdigit():
         return JSONResponse({"message": "That member could not be read."}, status_code=400)
 
-    notice = await inactivity_service.terminate(
-        context.guild_id, user_id, context.discord_id, context.username
+    notice, refusal = await inactivity_service.terminate(
+        context.guild_id, user_id, context.discord_id, context.username, context.level
     )
     if not notice:
-        return JSONResponse({"message": "That member is already terminated."}, status_code=409)
+        return JSONResponse({"message": refusal}, status_code=403)
 
     broker.publish(context.guild_id, "shiftWave", {"terminated": user_id})
     await record(

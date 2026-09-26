@@ -20,7 +20,7 @@ termination is recorded, so the ledger can show who has been terminated.
 import logging
 from typing import Any
 
-from app.core import db
+from app.core import db, permissions
 from app.core.util import integer, new_id, now, text
 from app.services import discord, quota as quota_service, settings as settings_service
 
@@ -115,6 +115,22 @@ async def _active_count(guild_id: str, user_id: str) -> int:
     )
 
 
+def may_terminate(actor_level: int, target_level: int) -> str:
+    """Why this person may not terminate that one, or an empty string if they may.
+
+    Nobody terminates management. Only management terminates an admin, and it
+    takes an admin or above to terminate anybody else, so nobody can terminate
+    somebody at their own level or above.
+    """
+    if target_level >= permissions.MANAGEMENT:
+        return "Members with a management role cannot be terminated."
+    if target_level >= permissions.ADMINISTRATOR and actor_level < permissions.MANAGEMENT:
+        return "Only management can terminate an admin."
+    if actor_level < permissions.ADMINISTRATOR:
+        return "Only admins and management can terminate members."
+    return ""
+
+
 def _staff_role_ids(stored: dict) -> set[str]:
     shift_settings = stored.get("shift_management") or {}
     staff_settings = stored.get("staff_management") or {}
@@ -141,7 +157,7 @@ async def _roster(guild_id: str, stored: dict, holders: list[str]) -> dict[str, 
     return found or {}
 
 
-async def ledger(guild_id: str) -> list[dict]:
+async def ledger(guild_id: str, actor_level: int = 0) -> list[dict]:
     """Every current staff member, worst first, with their tier.
 
     Staff holding no points are included as clear, so the ledger shows who is
@@ -194,10 +210,18 @@ async def ledger(guild_id: str) -> list[dict]:
         raw = tier_for(entry["points"], config)
         record = terminated.get(entry["user_id"])
         member = roster.get(entry["user_id"]) or {}
+        target_level = (
+            await permissions.level_from_roles(guild_id, entry["user_id"], member.get("roles"))
+            if member
+            else 0
+        )
+        refusal = may_terminate(actor_level, target_level)
         rows.append(
             {
                 **entry,
                 "handle": member.get("username") or "",
+                "can_terminate": not refusal,
+                "protected_reason": refusal,
                 "avatar_url": member.get("avatar_url") or "",
                 "tier": effective_tier(raw, config),
                 "eligible": raw == "termination" and not config["auto_terminate"] and not record,
@@ -467,21 +491,31 @@ async def _record_termination(
     )
 
 
-async def terminate(guild_id: str, user_id: str, by_id: str, by_username: str) -> dict | None:
+async def terminate(
+    guild_id: str, user_id: str, by_id: str, by_username: str, actor_level: int
+) -> tuple[dict | None, str]:
     """Terminate a member from the ledger, whatever their points.
 
     This is the same outcome as an automatic termination: the termination role
     goes on, the other tier roles and the configured staff roles come off, and
-    it is announced. Returns None if they are already terminated.
+    it is announced. Returns the notice, or None and the reason it was refused.
+
+    Who may be terminated is decided here from the target's current roles, not
+    from what the ledger showed, since those can change between the two.
     """
     if not db.available():
-        return None
+        return None, "The ledger is unavailable right now, try again shortly."
+
+    permissions.forget_level(guild_id, user_id)
+    refusal = may_terminate(actor_level, await permissions.level_for(guild_id, user_id))
+    if refusal:
+        return None, refusal
 
     existing = await db.inactivity_terminations_col().find_one(
         {"guild_id": str(guild_id), "user_id": str(user_id)}
     )
     if existing:
-        return None
+        return None, "That member is already terminated."
 
     stored = await settings_service.load(guild_id)
     config = _config(stored)
@@ -510,7 +544,7 @@ async def terminate(guild_id: str, user_id: str, by_id: str, by_username: str) -
         "terminated_by_username": by_username,
     }
     await _notify(guild_id, config, [notice])
-    return notice
+    return notice, ""
 
 
 async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool = False) -> None:
