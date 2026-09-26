@@ -163,3 +163,26 @@ async def void_inactivity_point(context: Guild, point_id: str = Path()):
     )
 
     return {"ok": True, "notice": notice}
+
+
+@router.post("/{guild_id}/TerminateInactivityMember/{user_id}")
+async def terminate_inactivity_member(context: Guild, user_id: str = Path()):
+    context.require(permissions.MANAGEMENT, permissions.manage_key(SECTION))
+
+    if not user_id.isdigit():
+        return JSONResponse({"message": "That member could not be read."}, status_code=400)
+
+    notice = await inactivity_service.terminate(
+        context.guild_id, user_id, context.discord_id, context.username
+    )
+    if not notice:
+        return JSONResponse({"message": "That member is already terminated."}, status_code=409)
+
+    broker.publish(context.guild_id, "shiftWave", {"terminated": user_id})
+    await record(
+        context.guild_id, context.discord_id, context.username, context.level,
+        "Terminated a member for inactivity", f"/dashboard/{SECTION}/inactivity",
+        {"member": notice.get("username"), "points": notice.get("points")},
+    )
+
+    return {"ok": True, "notice": notice}

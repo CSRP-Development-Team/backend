@@ -10,6 +10,11 @@ A member can only earn one point per cooldown window, a week by default, so a
 run of short waves cannot terminate somebody in a day.
 
 Members on approved leave are skipped, since their quota was already waived.
+
+Termination can be left to management. With automatic termination off, a
+member who reaches the threshold stays at strike and is flagged as eligible,
+and is only terminated when somebody does it from the ledger. Either way a
+termination is recorded, so the ledger can show who has been terminated.
 """
 
 import logging
@@ -43,6 +48,8 @@ def _config(stored: dict) -> dict:
         "strike_role": raw.get("strike_role"),
         "termination_role": raw.get("termination_role"),
         "strip_roles": raw.get("strip_roles") is True,
+        "auto_terminate": raw.get("auto_terminate") is not False,
+        "staff_roles": [str(role) for role in raw.get("staff_roles") or [] if role],
         "skip_leave": raw.get("skip_leave") is not False,
         "channel": raw.get("channel"),
         "direct_message": raw.get("direct_message") is True,
@@ -58,6 +65,13 @@ def tier_for(points: int, config: dict) -> str:
     if points >= config["warning_points"]:
         return "warning"
     return ""
+
+
+def effective_tier(tier: str, config: dict) -> str:
+    """The tier actually applied, which stops at strike without auto termination."""
+    if tier == "termination" and not config["auto_terminate"]:
+        return "strike"
+    return tier
 
 
 def _role_for(tier: str, config: dict) -> Any:
@@ -122,9 +136,27 @@ async def ledger(guild_id: str) -> list[dict]:
         if not entry["username"]:
             entry["username"] = text(document.get("username"))
 
+    terminated: dict[str, dict] = {}
+    if db.available():
+        cursor = db.inactivity_terminations_col().find({"guild_id": str(guild_id)})
+        async for record in cursor:
+            terminated[str(record.get("user_id"))] = record
+
     rows = []
     for entry in grouped.values():
-        rows.append({**entry, "tier": tier_for(entry["points"], config)})
+        raw = tier_for(entry["points"], config)
+        record = terminated.get(entry["user_id"])
+        rows.append(
+            {
+                **entry,
+                "tier": effective_tier(raw, config),
+                "eligible": raw == "termination" and not config["auto_terminate"] and not record,
+                "terminated": bool(record),
+                "terminated_at": integer((record or {}).get("terminated_at")),
+                "terminated_by_username": text((record or {}).get("terminated_by_username")),
+                "terminated_manually": (record or {}).get("manual") is True,
+            }
+        )
 
     rows.sort(key=lambda entry: entry["points"], reverse=True)
     return rows
@@ -274,15 +306,28 @@ async def award(guild_id: str, wave: dict) -> list[dict]:
         await db.activity_points_col().insert_one(document)
 
         after = before + 1
-        previous_tier = tier_for(before, config)
-        tier = tier_for(after, config)
+        raw_previous = tier_for(before, config)
+        raw = tier_for(after, config)
+        previous_tier = effective_tier(raw_previous, config)
+        tier = effective_tier(raw, config)
+
+        # Reaching the threshold with auto termination off changes nothing in
+        # Discord, but management needs to hear about it, so it still counts as
+        # a change worth announcing.
+        eligible = raw == "termination" and not config["auto_terminate"]
+        newly_eligible = eligible and raw_previous != "termination"
+        changed = tier != previous_tier or newly_eligible
+
+        if tier == "termination" and changed:
+            await _record_termination(guild_id, user_id, entry["username"], after, manual=False)
 
         notices.append(
             {
                 **serialise(document),
                 "points": after,
                 "tier": tier,
-                "tier_changed": tier != previous_tier,
+                "tier_changed": changed,
+                "eligible": newly_eligible,
             }
         )
 
@@ -323,7 +368,14 @@ async def void(guild_id: str, point_id: str, voided_by: str, voided_by_username:
 
     user_id = str(document.get("user_id"))
     after = await _active_count(guild_id, user_id)
-    tier = tier_for(after, config)
+    tier = effective_tier(tier_for(after, config), config)
+
+    # Voiding below the threshold undoes an automatic termination. A manual one
+    # was somebody's decision rather than the ledger's, so it stays.
+    if tier != "termination":
+        await db.inactivity_terminations_col().delete_many(
+            {"guild_id": str(guild_id), "user_id": user_id, "manual": {"$ne": True}}
+        )
 
     notice = {
         **serialise(document),
@@ -334,6 +386,80 @@ async def void(guild_id: str, point_id: str, voided_by: str, voided_by_username:
     }
 
     await _notify(guild_id, config, [notice], voided=True)
+    return notice
+
+
+async def _record_termination(
+    guild_id: str,
+    user_id: str,
+    username: str,
+    points: int,
+    manual: bool,
+    by_id: str = "",
+    by_username: str = "",
+) -> None:
+    await db.inactivity_terminations_col().update_one(
+        {"guild_id": str(guild_id), "user_id": str(user_id)},
+        {
+            "$setOnInsert": {
+                "_id": new_id(),
+                "guild_id": str(guild_id),
+                "user_id": str(user_id),
+                "username": username,
+                "points": points,
+                "manual": manual,
+                "terminated_by": str(by_id),
+                "terminated_by_username": by_username,
+                "terminated_at": now(),
+            }
+        },
+        upsert=True,
+    )
+
+
+async def terminate(guild_id: str, user_id: str, by_id: str, by_username: str) -> dict | None:
+    """Terminate a member from the ledger, whatever their points.
+
+    This is the same outcome as an automatic termination: the termination role
+    goes on, the other tier roles and the configured staff roles come off, and
+    it is announced. Returns None if they are already terminated.
+    """
+    if not db.available():
+        return None
+
+    existing = await db.inactivity_terminations_col().find_one(
+        {"guild_id": str(guild_id), "user_id": str(user_id)}
+    )
+    if existing:
+        return None
+
+    stored = await settings_service.load(guild_id)
+    config = _config(stored)
+
+    latest = await db.activity_points_col().find_one(
+        {"guild_id": str(guild_id), "user_id": str(user_id)}, sort=[("awarded_at", -1)]
+    )
+    username = text((latest or {}).get("username"))
+    if not username:
+        member = await discord.get_member(str(guild_id), str(user_id))
+        user = (member or {}).get("user") or {}
+        username = user.get("global_name") or user.get("username") or "Unknown member"
+
+    points = await _active_count(guild_id, user_id)
+    await _record_termination(
+        guild_id, user_id, username, points, manual=True, by_id=by_id, by_username=by_username
+    )
+
+    notice = {
+        "user_id": str(user_id),
+        "username": username,
+        "points": points,
+        "tier": "termination",
+        "tier_changed": True,
+        "manual": True,
+        "terminated_by_username": by_username,
+    }
+    await _notify(guild_id, config, [notice])
     return notice
 
 
@@ -356,6 +482,9 @@ async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool
                 "seconds": integer(notice.get("seconds")),
                 "quota": integer(notice.get("quota")),
                 "wave_number": integer(notice.get("wave_number")),
+                "manual": notice.get("manual") is True,
+                "eligible": notice.get("eligible") is True,
+                "terminated_by_username": text(notice.get("terminated_by_username")),
                 "role": _role_for(notice.get("tier") or "", config),
                 "clear_roles": [
                     _role_for(tier, config)
@@ -376,6 +505,7 @@ async def _notify(guild_id: str, config: dict, notices: list[dict], voided: bool
             "channel": config["channel"],
             "direct_message": config["direct_message"],
             "strip_roles": config["strip_roles"],
+            "staff_roles": [int(role) for role in config["staff_roles"] if role.isdigit()],
             "thresholds": {
                 "warning": config["warning_points"],
                 "strike": config["strike_points"],

@@ -219,6 +219,10 @@ def activity_points_col() -> AsyncIOMotorCollection:
     return panel("panel_activity_points")
 
 
+def inactivity_terminations_col() -> AsyncIOMotorCollection:
+    return panel("panel_inactivity_terminations")
+
+
 INDEXES: list[tuple[str, str, list[tuple[str, Any]], dict[str, Any]]] = [
     (config.PANEL_DB_NAME, "panel_sessions", [("token", 1)], {"unique": True}),
     (config.PANEL_DB_NAME, "panel_sessions", [("expires_at", 1)], {"expireAfterSeconds": 0}),
@@ -242,6 +246,7 @@ INDEXES: list[tuple[str, str, list[tuple[str, Any]], dict[str, Any]]] = [
     (config.PANEL_DB_NAME, "panel_shift_waves", [("status", 1), ("end_at", 1)], {}),
     (config.PANEL_DB_NAME, "panel_activity_points", [("guild_id", 1), ("user_id", 1), ("voided", 1)], {}),
     (config.PANEL_DB_NAME, "panel_activity_points", [("guild_id", 1), ("awarded_at", -1)], {}),
+    (config.PANEL_DB_NAME, "panel_inactivity_terminations", [("guild_id", 1), ("user_id", 1)], {}),
 ]
 
 
