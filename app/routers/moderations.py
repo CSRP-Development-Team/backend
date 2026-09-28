@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
 from app.core.audit import record
-from app.core.auth import Guild, StaffGuild
+from app.core.auth import Guild, Member, StaffGuild
 from app.core.events import broker
 from app.core.util import integer, text
 from app.services import botipc, moderations
@@ -53,7 +53,7 @@ async def get_moderations(
 
 
 @router.get("/{guild_id}/GetMyModerations")
-async def my_moderations(context: Guild) -> dict:
+async def my_moderations(context: Member) -> dict:
     """The public server page shows a player their own record once linked."""
     link = await db.oauth2_col().find_one({"discord_id": int(context.discord_id)})
     if not link or not link.get("roblox_id"):

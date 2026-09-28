@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
 from app.core.audit import record
-from app.core.auth import Guild
+from app.core.auth import Guild, Member
 from app.core.events import broker
 from app.core.util import integer, new_id, now, text
 from app.services import botipc, discord, quota as quota_service, settings as settings_service, shifts as shift_service
@@ -365,7 +365,12 @@ async def user_shifts(context: Guild, user_id: str = Path()) -> dict:
 
 
 @router.get("/{guild_id}/{user_id}/GetUserRoles")
-async def user_roles(context: Guild, user_id: str = Path()) -> dict:
+async def user_roles(context: Member, user_id: str = Path()) -> dict:
+    # An applicant's own roles decide whether they may apply, so members may
+    # read theirs. Anybody else's stays with those the staff gate let in.
+    if user_id != context.discord_id and not context.has_access:
+        return JSONResponse({"message": "You do not have access to that server."}, status_code=403)
+
     member = await discord.get_member(context.guild_id, user_id)
     if not member:
         return {"username": "", "roles": []}

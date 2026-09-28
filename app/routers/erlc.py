@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Path
 from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
-from app.core.auth import Guild, MaybeGuild, StaffGuild
+from app.core.auth import Guild, MaybeGuild, Member, StaffGuild
 from app.core.util import now, text
 from app.services import erlc, prc, scanner
 from app.services.erlc import ErlcUnavailable
@@ -140,15 +140,24 @@ async def erlc_players(context: Guild):
 
 
 @router.get("/{guild_id}/GetERLCBans")
-async def erlc_bans(context: Guild):
+async def erlc_bans(context: Member):
     status, body = await prc.bans(context.guild_id)
     if status != 200:
         return _unavailable(erlc.failure(status, body))
 
+    bans = (body or {}).items()
+
+    # A ban appeal needs to know whether the applicant is banned, not who else
+    # is, so a member sees only their own entry.
+    if not context.has_access:
+        link = await db.oauth2_col().find_one({"discord_id": int(context.discord_id)})
+        own = str((link or {}).get("roblox_id") or "")
+        bans = [(user_id, name) for user_id, name in bans if own and str(user_id) == own]
+
     return {
         "Bans": [
             {"PlayerId": str(user_id), "PlayerName": str(name)}
-            for user_id, name in (body or {}).items()
+            for user_id, name in bans
         ]
     }
 

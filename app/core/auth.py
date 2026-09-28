@@ -145,6 +145,11 @@ class GuildContext:
     def username(self) -> str:
         return self.user.username
 
+    @property
+    def has_access(self) -> bool:
+        """Whether this is somebody the staff gate would have let in."""
+        return self.level > 0 or bool(self.granted)
+
     def at_least(self, level: int) -> bool:
         return self.level >= level
 
@@ -210,6 +215,34 @@ async def optional_guild_context(
 
 
 MaybeGuild = Annotated[GuildContext | None, Depends(optional_guild_context)]
+
+
+async def member_context(
+    guild_id: Annotated[str, Path(alias="guild_id")],
+    user: CurrentUser,
+) -> GuildContext:
+    """A signed in user's standing in a guild, whether or not they are staff.
+
+    For what a community member reaches with an account: an application, a
+    ban appeal, their own record. Somebody who is not staff comes through at
+    level 0 with nothing granted, so every route taking this has to decide
+    for itself what they may see. They need not be in the Discord server at
+    all, since a ban appeal can come from somebody banned from it.
+    """
+    if not is_snowflake(guild_id):
+        raise HTTPException(status_code=404, detail="Unknown server.")
+
+    resolved = await permissions.resolve(guild_id, user.discord_id)
+    return GuildContext(
+        user=user,
+        guild_id=guild_id,
+        level=resolved["level"],
+        mode=resolved["mode"],
+        granted=resolved["permissions"],
+    )
+
+
+Member = Annotated[GuildContext, Depends(member_context)]
 
 
 async def staff_context(context: Guild) -> GuildContext:

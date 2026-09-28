@@ -1,14 +1,15 @@
 import datetime
 import logging
+import time
 
 from fastapi import APIRouter, Body, Path
 from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
 from app.core.audit import record
-from app.core.auth import CurrentUser, Guild
+from app.core.auth import CurrentUser, Guild, Member
 from app.core.util import integer, jsonable, new_id, now, text
-from app.services import botipc, discord
+from app.services import botipc, discord, prc
 from app.routers.users import roblox_payload
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,107 @@ def _form(document: dict) -> dict:
     payload = jsonable(document)
     payload["id"] = str(payload.pop("_id", payload.get("id", "")))
     return payload
+
+
+# What an applicant never needs: the answer key, how the form is scored, and
+# where its results and alerts go. Scoring happens here on submit, so none of
+# it has to leave the server for somebody filling the form in.
+_APPLICANT_HIDDEN_LISTS = (
+    "alertRoles",
+    "editorRoles",
+    "rolesAddedOnApproval",
+    "rolesRemovedOnApproval",
+    "rolesRemovedOnDenial",
+    "acceptPresets",
+    "denyPresets",
+)
+
+
+def _applicant_form(document: dict) -> dict:
+    payload = _form(document)
+
+    for question in payload.get("questions") or []:
+        if isinstance(question, dict):
+            question["correct"] = []
+            question["points"] = 0
+            question.pop("selectionArea", None)
+
+    scoring = payload.get("scoring")
+    if isinstance(scoring, dict):
+        scoring["defaultPoints"] = 0
+        scoring["minimumPoints"] = 0
+
+    for key in _APPLICANT_HIDDEN_LISTS:
+        payload[key] = []
+    payload["resultsChannel"] = ""
+    payload["alertChannel"] = ""
+    payload.pop("decisionEmbeds", None)
+    return payload
+
+
+def _account_age_days(discord_id: str) -> float:
+    try:
+        created = ((int(discord_id) >> 22) + 1_420_070_400_000) / 1000
+    except ValueError:
+        return float("inf")
+    return (time.time() - created) / 86_400
+
+
+async def _refusal(context, form: dict, application_id: str) -> str:
+    """Why this person may not submit, or an empty string if they may.
+
+    The apply page checks all of this first to show a proper explanation, but
+    anybody can submit straight to this route, so the checks have to hold
+    here as well. They mirror the page's order and conditions exactly.
+    """
+    required = {str(role) for role in form.get("requiredRoles") or []}
+    blacklisted = {str(role) for role in form.get("blacklistedRoles") or []}
+    if required or blacklisted:
+        member = await discord.get_member(context.guild_id, context.discord_id)
+        if not member:
+            return "You have to be in the server to apply."
+        held = {str(role) for role in member.get("roles") or []}
+        if required and not required & held:
+            return "You are missing a role this form requires."
+        if blacklisted & held:
+            return "You have a role that cannot apply to this form."
+
+    minimum_age = integer(form.get("minimumAccountAge"))
+    if minimum_age and _account_age_days(context.discord_id) < minimum_age:
+        return f"Your Discord account has to be at least {minimum_age} days old to apply."
+
+    if form.get("robloxRequired") is True:
+        link = await db.oauth2_col().find_one({"discord_id": int(context.discord_id)})
+        roblox_id = (link or {}).get("roblox_id")
+        if not roblox_id:
+            return "This form needs a linked ROBLOX account."
+
+        if form.get("isBanAppeal") is True:
+            status, bans = await prc.bans(context.guild_id)
+            if status != 200:
+                return "Your ban could not be checked right now, try again shortly."
+            if str(roblox_id) not in {str(key) for key in (bans or {})}:
+                return "This is a ban appeal and there is no active ban on your ROBLOX account."
+
+        max_logs = integer(form.get("maxLogs"))
+        if max_logs:
+            logs = await db.punishments_col().count_documents(
+                {"Guild": int(context.guild_id), "UserID": int(roblox_id)}
+            )
+            if logs > max_logs:
+                return f"This form only accepts applicants with {max_logs} logs or fewer."
+
+    pending = await db.responses_col().find_one(
+        {
+            "applicationID": application_id,
+            "discordID": context.discord_id,
+            "$or": [{"staged": True}, {"reviewStatus": "unreviewed"}],
+        }
+    )
+    if pending:
+        return "Your last application is still waiting on a decision."
+
+    return ""
 
 
 def _response(document: dict) -> dict:
@@ -69,13 +171,18 @@ async def all_applications(context: Guild) -> dict:
 
 
 @router.get("/{guild_id}/{application_id}/GetApplication")
-async def get_application(context: Guild, application_id: str = Path()) -> dict:
+async def get_application(context: Member, application_id: str = Path()) -> dict:
     document = await db.applications_col().find_one(
         {"_id": application_id, "guildID": context.guild_id}
     )
     if not document:
         return JSONResponse({"message": "That application no longer exists."}, status_code=404)
-    return _form(document)
+
+    # Community members fill forms in too, so they are let through, but they
+    # get the form without its answer key.
+    if context.has_access:
+        return _form(document)
+    return _applicant_form(document)
 
 
 @router.post("/{guild_id}/CreateApplication")
@@ -160,7 +267,7 @@ async def all_responses(context: Guild, application_id: str = Path()) -> dict:
 
 
 @router.get("/{guild_id}/{application_id}/GetUserApplications")
-async def user_responses(context: Guild, application_id: str = Path()) -> dict:
+async def user_responses(context: Member, application_id: str = Path()) -> dict:
     cursor = db.responses_col().find(
         {"applicationID": application_id, "discordID": context.discord_id}
     ).sort("submittedAt", -1)
@@ -169,7 +276,7 @@ async def user_responses(context: Guild, application_id: str = Path()) -> dict:
 
 
 @router.post("/{guild_id}/{application_id}/SubmitResponse")
-async def submit_response(context: Guild, application_id: str = Path(), body: dict = Body(default_factory=dict)):
+async def submit_response(context: Member, application_id: str = Path(), body: dict = Body(default_factory=dict)):
     form = await db.applications_col().find_one(
         {"_id": application_id, "guildID": context.guild_id}
     )
@@ -192,11 +299,23 @@ async def submit_response(context: Guild, application_id: str = Path(), body: di
                 {"message": "You have applied too recently, try again later."}, status_code=429
             )
 
+    # How many times one person can apply, as the setting describes it.
+    # Counting everybody's responses closed the form to all applicants once
+    # that many people had applied between them.
     max_responses = integer(form.get("maxResponses"))
     if max_responses:
-        count = await db.responses_col().count_documents({"applicationID": application_id})
+        count = await db.responses_col().count_documents(
+            {"applicationID": application_id, "discordID": context.discord_id}
+        )
         if count >= max_responses:
-            return JSONResponse({"message": "This application is full."}, status_code=409)
+            return JSONResponse(
+                {"message": "You have submitted the maximum number of responses for this form."},
+                status_code=409,
+            )
+
+    refusal = await _refusal(context, form, application_id)
+    if refusal:
+        return JSONResponse({"message": refusal}, status_code=403)
 
     answers = body.get("answers") if isinstance(body.get("answers"), dict) else body
     score = _grade(form, answers if isinstance(answers, dict) else {})
