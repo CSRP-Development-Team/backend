@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 from app import config
 from app.core import db, permissions
 from app.core.audit import record
-from app.core.auth import Guild, StaffGuild
+from app.core.auth import Guild, Member, StaffGuild
 from app.core.util import integer, jsonable, new_id, now, text
 from app.services import botipc, settings as settings_service
 
@@ -156,7 +156,7 @@ async def save_priority_settings(context: Guild, body: dict = Body(default_facto
 
 
 @router.get("/{guild_id}/GetPriorityRequestOptions")
-async def priority_request_options(context: Guild) -> dict:
+async def priority_request_options(context: Member) -> dict:
     stored = await settings_service.load(context.guild_id)
     priorities = stored.get("priorities") or {}
 

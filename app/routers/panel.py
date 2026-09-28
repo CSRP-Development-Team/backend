@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
 from app.core.audit import record
-from app.core.auth import Guild
+from app.core.auth import Guild, Member
 from app.core.events import broker
 from app.core.util import integer, new_id, now, text
 from app.services import botipc, discord, erlc, prc, roblox, settings as settings_service, todo
@@ -134,8 +134,60 @@ async def active_priorities(context: Guild) -> dict:
     return {"priorities": [_priority(entry) for entry in documents]}
 
 
+MEMBER_PRIORITY_REASON = 500
+MEMBER_PRIORITY_MINUTES = 1440
+MEMBER_PRIORITY_FLOOR = 60
+
+
+async def _member_priority_refusal(
+    context, priority_settings: dict, member: dict | None, body: dict
+) -> tuple[str, int] | None:
+    """Why a community member may not make this request, with its status.
+
+    Each request posts to the priorities channel and waits on staff, so a
+    member may only have one outstanding, and even with no cooldown set they
+    wait a minute between requests.
+    """
+    if not member:
+        return "You have to be in the server to request a priority.", 403
+
+    types = {
+        text(entry.get("name"))
+        for entry in priority_settings.get("request_types") or []
+        if isinstance(entry, dict) and entry.get("name")
+    }
+    if text(body.get("type")) not in types:
+        return "Pick one of this server's request types.", 400
+
+    reason = text(body.get("reason"))
+    if not 2 <= len(reason) <= MEMBER_PRIORITY_REASON:
+        return f"Give a reason between 2 and {MEMBER_PRIORITY_REASON} characters.", 400
+
+    minutes = integer(body.get("time"))
+    if not 1 <= minutes <= MEMBER_PRIORITY_MINUTES:
+        return f"Ask for between 1 and {MEMBER_PRIORITY_MINUTES} minutes.", 400
+
+    pending = await db.priorities_col().find_one(
+        {"guild_id": context.guild_id, "user_id": context.discord_id, "status": "pending"}
+    )
+    if pending:
+        return "You already have a priority request waiting on staff.", 409
+
+    recent = await db.priorities_col().find_one(
+        {
+            "guild_id": context.guild_id,
+            "user_id": context.discord_id,
+            "created_at": {"$gte": now() - MEMBER_PRIORITY_FLOOR},
+        }
+    )
+    if recent:
+        return "Wait a minute before requesting another priority.", 429
+
+    return None
+
+
 @router.post("/{guild_id}/CreatePriority")
-async def create_priority(context: Guild, body: dict = Body(default_factory=dict)):
+async def create_priority(context: Member, body: dict = Body(default_factory=dict)):
     stored = await settings_service.load(context.guild_id)
     priority_settings = stored.get("priorities") or {}
 
@@ -149,6 +201,15 @@ async def create_priority(context: Guild, body: dict = Body(default_factory=dict
     member_roles = {str(entry) for entry in (member or {}).get("roles", [])}
     if blacklisted & member_roles:
         return JSONResponse({"error": "You cannot request priorities."}, status_code=403)
+
+    # Community members request priorities from the public page. Staff never
+    # could be refused here, and still are not; everybody else has to meet
+    # what the page asks of them, since this route can be called directly.
+    if not context.has_access:
+        refusal = await _member_priority_refusal(context, priority_settings, member, body)
+        if refusal:
+            message, status = refusal
+            return JSONResponse({"error": message}, status_code=status)
 
     cooldown = integer(priority_settings.get("cooldown"))
     if cooldown:
