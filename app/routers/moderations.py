@@ -8,7 +8,7 @@ from app.core.audit import record
 from app.core.auth import Guild, Member, StaffGuild
 from app.core.events import broker
 from app.core.util import integer, text
-from app.services import botipc, moderations, prc, roblox
+from app.services import botipc, discord, moderations, prc, roblox, settings as settings_service
 
 logger = logging.getLogger(__name__)
 
@@ -151,15 +151,48 @@ def _server_not_running(status: int, body: dict) -> bool:
     return code == 3002 or (status == 422 and not code)
 
 
+async def may_complete_bolos(context) -> bool:
+    """Whether this person may complete BOLOs, which bans the player in game.
+
+    Admins and management always may. So may anybody holding a role picked
+    under the punishment settings, which is how in-game admins get it without
+    being given admin over the whole bot, and anybody a permission role grants
+    it to.
+    """
+    if context.at_least(permissions.ADMINISTRATOR):
+        return True
+    if context.grants("panel.moderation.complete") or context.grants("panel.moderation.update"):
+        return True
+
+    stored = await settings_service.load(context.guild_id)
+    allowed = {
+        str(role) for role in (stored.get("punishments") or {}).get("bolo_complete_roles") or []
+    }
+    if not allowed:
+        return False
+
+    member = await discord.get_member(context.guild_id, context.discord_id)
+    held = {str(role) for role in (member or {}).get("roles") or []}
+    return bool(allowed & held)
+
+
+@router.get("/{guild_id}/CanCompleteBolos")
+async def can_complete_bolos(context: Guild) -> dict:
+    return {"allowed": await may_complete_bolos(context)}
+
+
 @router.post("/{guild_id}/CompleteBolo")
 async def complete_bolo(context: Guild, ID: str = Query(default="")):
     """Ban a BOLO's player in game, and only then mark the BOLO complete.
 
     The player comes from the BOLO itself, never from the caller, so this
-    cannot be used to ban anybody a BOLO was not raised against. It needs the
-    same level as completing a BOLO always has.
+    cannot be used to ban anybody a BOLO was not raised against. Who may use
+    it is decided by `may_complete_bolos`.
     """
-    context.require(permissions.ADMINISTRATOR, "panel.moderation.update")
+    if not await may_complete_bolos(context):
+        return JSONResponse(
+            {"message": "You are not allowed to complete BOLOs."}, status_code=403
+        )
 
     document = await moderations.find_one(context.guild_id, ID)
     if not document or text(document.get("Type")).lower() != "bolo":

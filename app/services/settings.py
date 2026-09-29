@@ -33,6 +33,7 @@ BASE_CONFIGURATION: dict[str, Any] = {
         "bolo_channel": None,
         "staff_alert_channel": None,
         "staff_alert_roles": [],
+        "bolo_complete_roles": [],
     },
     "shift_management": {
         "enabled": False,
