@@ -176,6 +176,26 @@ async def may_complete_bolos(context) -> bool:
     return bool(allowed & held)
 
 
+async def _bolo_roblox_id(document: dict) -> str:
+    """The ROBLOX id a BOLO is against, looking the username up if it has none.
+
+    Ids are stored as numbers, which `text` treats as missing, so they are
+    read with `str` instead. Reading them through `text` made every BOLO look
+    like it had no account.
+    """
+    stored = document.get("UserID")
+    if stored is not None and str(stored).isdigit():
+        return str(stored)
+
+    username = text(document.get("Username"))
+    if not username:
+        return ""
+
+    found = await roblox.get_user_by_username(username)
+    found_id = (found or {}).get("id")
+    return str(found_id) if found_id is not None and str(found_id).isdigit() else ""
+
+
 @router.get("/{guild_id}/CanCompleteBolos")
 async def can_complete_bolos(context: Guild) -> dict:
     return {"allowed": await may_complete_bolos(context)}
@@ -200,11 +220,8 @@ async def complete_bolo(context: Guild, ID: str = Query(default="")):
             {"message": "That BOLO no longer exists, or is already complete."}, status_code=404
         )
 
-    roblox_id = text(document.get("UserID"))
-    if not roblox_id.isdigit():
-        found = await roblox.get_user_by_username(text(document.get("Username")))
-        roblox_id = text((found or {}).get("id"))
-    if not roblox_id.isdigit():
+    roblox_id = await _bolo_roblox_id(document)
+    if not roblox_id:
         return JSONResponse(
             {"message": "The ROBLOX account on this BOLO could not be found."}, status_code=400
         )
