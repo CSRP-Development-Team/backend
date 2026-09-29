@@ -78,6 +78,8 @@ class GuildState:
         self.sniper_hits: dict[str, list[int]] = {}
         self.recent_commands: list[dict] = []
         self.recent_joins: dict[str, int] = {}
+        self.teams: dict[str, str] = {}
+        self.recent_team_changes: dict[str, int] = {}
         self.flags: dict[str, dict] = {}
 
 
@@ -478,6 +480,34 @@ def remember_joins(guild: GuildState, rows: list[dict], moment: int) -> None:
     }
 
 
+def remember_teams(guild: GuildState, players: list[dict], moment: int) -> None:
+    """Note who changed team, since that respawns them at the new team's spawn.
+
+    A spawn can be across the map, so a team change is as good a reason for a
+    long jump as a join or a teleport. Only a change against a team already
+    seen counts, so the first scan of somebody records them without flagging.
+    """
+    for entry in players:
+        parsed = erlc.player_entry(entry)
+        user_id = parsed["ID"]
+        if not user_id:
+            continue
+
+        team = parsed["Team"]
+        previous = guild.teams.get(user_id)
+        if previous is not None and previous != team:
+            guild.recent_team_changes[user_id] = moment
+        guild.teams[user_id] = team
+
+    present = {erlc.player_entry(entry)["ID"] for entry in players}
+    guild.teams = {user_id: team for user_id, team in guild.teams.items() if user_id in present}
+
+    cutoff = moment - TELEPORT_LOOKBACK
+    guild.recent_team_changes = {
+        user_id: stamp for user_id, stamp in guild.recent_team_changes.items() if stamp >= cutoff
+    }
+
+
 def explained(guild: GuildState, name: str, user_id: str, moment: int) -> bool:
     """Whether something in the last window accounts for a player moving far.
 
@@ -485,6 +515,8 @@ def explained(guild: GuildState, name: str, user_id: str, moment: int) -> bool:
     what `:to them` and `:bring them` look like from the log's point of view.
     """
     if moment - guild.recent_joins.get(user_id, 0) <= TELEPORT_LOOKBACK:
+        return True
+    if moment - guild.recent_team_changes.get(user_id, 0) <= TELEPORT_LOOKBACK:
         return True
 
     lowered = name.lower()
@@ -525,7 +557,7 @@ def flag_movement(
             "moved": int(moved),
             "reason": (
                 f"Covered {int(moved)} map units in {int(ACTIVE_TICK)}s "
-                "with no teleport command to explain it."
+                "with no teleport command, team change or join to explain it."
             ),
         }
 
@@ -584,6 +616,7 @@ async def tick(guild_id: str) -> float:
 
     remember_commands(guild, commands, moment)
     remember_joins(guild, joins, moment)
+    remember_teams(guild, players, moment)
 
     if not guild.primed:
         # First pass only records where the logs are. Without this every kick,
