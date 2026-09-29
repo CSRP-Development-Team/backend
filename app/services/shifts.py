@@ -58,7 +58,9 @@ def serialise(document: dict, username: str = "", nickname: str = "") -> dict:
             }
             for entry in document.get("Breaks") or []
         ],
-        "Moderations": document.get("Moderations") or [],
+        # The bot stores these as ObjectIds, which cannot be sent as JSON, so
+        # any shift with a punishment logged on it failed to load.
+        "Moderations": [str(entry) for entry in document.get("Moderations") or []],
     }
 
 
