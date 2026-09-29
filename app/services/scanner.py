@@ -80,6 +80,7 @@ class GuildState:
         self.recent_joins: dict[str, int] = {}
         self.teams: dict[str, str] = {}
         self.recent_team_changes: dict[str, int] = {}
+        self.recent_deaths: dict[str, int] = {}
         self.flags: dict[str, dict] = {}
 
 
@@ -480,6 +481,21 @@ def remember_joins(guild: GuildState, rows: list[dict], moment: int) -> None:
     }
 
 
+def remember_deaths(guild: GuildState, rows: list[dict], moment: int) -> None:
+    """A player who was killed respawns, often nowhere near where they died."""
+    for entry in rows:
+        _, user_id = erlc.split_player(entry.get("Killed"))
+        if user_id:
+            guild.recent_deaths[user_id] = max(
+                guild.recent_deaths.get(user_id, 0), integer(entry.get("Timestamp"))
+            )
+
+    cutoff = moment - TELEPORT_LOOKBACK
+    guild.recent_deaths = {
+        user_id: stamp for user_id, stamp in guild.recent_deaths.items() if stamp >= cutoff
+    }
+
+
 def remember_teams(guild: GuildState, players: list[dict], moment: int) -> None:
     """Note who changed team, since that respawns them at the new team's spawn.
 
@@ -517,6 +533,8 @@ def explained(guild: GuildState, name: str, user_id: str, moment: int) -> bool:
     if moment - guild.recent_joins.get(user_id, 0) <= TELEPORT_LOOKBACK:
         return True
     if moment - guild.recent_team_changes.get(user_id, 0) <= TELEPORT_LOOKBACK:
+        return True
+    if moment - guild.recent_deaths.get(user_id, 0) <= TELEPORT_LOOKBACK:
         return True
 
     lowered = name.lower()
@@ -557,7 +575,7 @@ def flag_movement(
             "moved": int(moved),
             "reason": (
                 f"Covered {int(moved)} map units in {int(ACTIVE_TICK)}s "
-                "with no teleport command, team change or join to explain it."
+                "with no teleport command, team change, death or join to explain it."
             ),
         }
 
@@ -617,6 +635,7 @@ async def tick(guild_id: str) -> float:
     remember_commands(guild, commands, moment)
     remember_joins(guild, joins, moment)
     remember_teams(guild, players, moment)
+    remember_deaths(guild, kills, moment)
 
     if not guild.primed:
         # First pass only records where the logs are. Without this every kick,
