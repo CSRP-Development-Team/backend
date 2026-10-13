@@ -16,6 +16,7 @@ from app.routers import (
     applications,
     audit,
     auth,
+    departments,
     discord_routes,
     erlc,
     files,
@@ -151,3 +152,4 @@ app.include_router(analytics.router)
 app.include_router(audit.router)
 app.include_router(loa.router)
 app.include_router(applications.router)
+app.include_router(departments.router)
