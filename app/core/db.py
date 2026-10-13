@@ -227,6 +227,14 @@ def departments_col() -> AsyncIOMotorCollection:
     return panel("panel_departments")
 
 
+def department_shifts_col() -> AsyncIOMotorCollection:
+    return panel("panel_department_shifts")
+
+
+def department_members_col() -> AsyncIOMotorCollection:
+    return panel("panel_department_members")
+
+
 INDEXES: list[tuple[str, str, list[tuple[str, Any]], dict[str, Any]]] = [
     (config.PANEL_DB_NAME, "panel_sessions", [("token", 1)], {"unique": True}),
     (config.PANEL_DB_NAME, "panel_sessions", [("expires_at", 1)], {"expireAfterSeconds": 0}),
@@ -253,6 +261,19 @@ INDEXES: list[tuple[str, str, list[tuple[str, Any]], dict[str, Any]]] = [
     (config.PANEL_DB_NAME, "panel_inactivity_terminations", [("guild_id", 1), ("user_id", 1)], {}),
     (config.PANEL_DB_NAME, "panel_departments", [("main_guild_id", 1), ("created_at", 1)], {}),
     (config.PANEL_DB_NAME, "panel_departments", [("guild_id", 1)], {}),
+    (
+        config.PANEL_DB_NAME,
+        "panel_department_shifts",
+        [("department_id", 1), ("started_at", 1)],
+        {},
+    ),
+    (
+        config.PANEL_DB_NAME,
+        "panel_department_shifts",
+        [("department_id", 1), ("user_id", 1), ("ended_at", 1)],
+        {},
+    ),
+    (config.PANEL_DB_NAME, "panel_department_members", [("department_id", 1)], {}),
 ]
 
 

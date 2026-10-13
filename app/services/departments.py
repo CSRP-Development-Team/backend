@@ -27,7 +27,10 @@ logger = logging.getLogger(__name__)
 
 PERMISSIONS: dict[str, str] = {
     "department.view": "Open the department dashboard",
-    "settings.manage": "Change the department's ranks, access roles and details",
+    "settings.manage": "Change the department's ranks, access roles, details and shift settings",
+    "shifts.use": "Go on duty",
+    "shifts.manage": "Manage anybody's shifts and duty time",
+    "callsigns.manage": "Assign callsigns and answer callsign requests",
 }
 
 TEAMS = ("Police", "Sheriff", "Fire", "DOT", "Jail", "Civilian")
@@ -300,8 +303,10 @@ def clean_access_roles(value: Any, role_ids: set[str]) -> list[dict]:
     return entries
 
 
-async def save_settings(document: dict, ranks: list[dict], access_roles: list[dict]) -> None:
-    await db.departments_col().update_one(
-        {"_id": document["_id"]},
-        {"$set": {"ranks": ranks, "access_roles": access_roles, "updated_at": now()}},
-    )
+async def save_settings(
+    document: dict, ranks: list[dict], access_roles: list[dict], shifts: dict | None = None
+) -> None:
+    changes: dict = {"ranks": ranks, "access_roles": access_roles, "updated_at": now()}
+    if shifts is not None:
+        changes["shifts"] = shifts
+    await db.departments_col().update_one({"_id": document["_id"]}, {"$set": changes})

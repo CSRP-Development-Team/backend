@@ -15,7 +15,7 @@ from app.core import db
 from app.core.audit import record
 from app.core.auth import CurrentUser, ManagementGuild, hash_token
 from app.core.util import text
-from app.services import departments, discord
+from app.services import department_shifts, departments, discord
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +196,7 @@ async def department_overview(user: CurrentUser, department_id: str = Path()):
         "permissions": sorted(held),
         "catalog": departments.PERMISSIONS,
         "teams": list(departments.TEAMS),
+        "shifts": department_shifts.settings(document),
     }
 
 
@@ -242,10 +243,14 @@ async def save_department_settings(
     try:
         ranks = departments.clean_ranks(body.get("ranks"), role_ids)
         access_roles = departments.clean_access_roles(body.get("access_roles"), role_ids)
+        shift_settings = None
+        if "shifts" in body:
+            channel_ids = {str(channel.get("id")) for channel in await discord.get_channels(guild_id) or []}
+            shift_settings = department_shifts.clean_settings(body.get("shifts"), role_ids, channel_ids)
         if "details" in body:
             document = await departments.update_details(document, body.get("details") or {})
     except ValueError as error:
         return JSONResponse({"message": str(error)}, status_code=400)
 
-    await departments.save_settings(document, ranks, access_roles)
+    await departments.save_settings(document, ranks, access_roles, shift_settings)
     return {"ok": True}
