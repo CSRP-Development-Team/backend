@@ -9,7 +9,7 @@ from app.core import db, permissions
 from app.core.auth import CurrentUser, hash_token, session_cache
 from app.core.cache import TtlCache
 from app.core.util import integer, is_snowflake, now, text
-from app.services import discord, roblox, settings as settings_service
+from app.services import departments, discord, roblox, settings as settings_service
 from app.services.shifts import elapsed
 
 logger = logging.getLogger(__name__)
@@ -108,7 +108,12 @@ async def _build_guilds(user: CurrentUser) -> list[dict]:
         reviewer = await _application_access(guild_id, user.discord_id)
         resolved = await permissions.resolve(guild_id, user.discord_id)
 
-        if level <= 0 and not reviewer and not resolved["permissions"]:
+        department_id = await departments.department_of_server(guild_id)
+        if department_id:
+            document = await departments.find(department_id)
+            if not document or "department.view" not in await departments.access(document, user.discord_id):
+                continue
+        elif level <= 0 and not reviewer and not resolved["permissions"]:
             continue
 
         stored = await settings_service.load(guild_id)
@@ -124,6 +129,7 @@ async def _build_guilds(user: CurrentUser) -> list[dict]:
                 "ApplicationAccess": reviewer,
                 "OverviewEnabled": (overview or {}).get("enabled", True) is not False,
                 "Pinned": guild_id in pinned_ids,
+                "Department": department_id,
             }
         )
 

@@ -41,7 +41,7 @@ async def _with_server(document: dict) -> dict:
             "id": guild_id,
             "name": text((server or {}).get("name")),
             "icon_url": (
-                f"https://cdn.discordapp.com/icons/{guild_id}/{server['icon']}.png?size=64"
+                f"https://cdn.discordapp.com/icons/{guild_id}/{server['icon']}.png?size=128"
                 if (server or {}).get("icon")
                 else ""
             ),

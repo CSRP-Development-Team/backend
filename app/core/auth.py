@@ -11,7 +11,7 @@ from app import config
 from app.core import db, permissions
 from app.core.cache import TtlCache
 from app.core.util import is_snowflake
-from app.services import discord
+from app.services import departments, discord
 
 logger = logging.getLogger(__name__)
 
@@ -166,12 +166,21 @@ class GuildContext:
         raise HTTPException(status_code=403, detail="You do not have permission to do that.")
 
 
+async def _refuse_department(guild_id: str) -> None:
+    if await departments.department_of_server(guild_id):
+        raise HTTPException(
+            status_code=404,
+            detail="That server is a department server. Open it from the department dashboard.",
+        )
+
+
 async def guild_context(
     guild_id: Annotated[str, Path(alias="guild_id")],
     user: CurrentUser,
 ) -> GuildContext:
     if not is_snowflake(guild_id):
         raise HTTPException(status_code=404, detail="Unknown server.")
+    await _refuse_department(guild_id)
 
     resolved = await permissions.resolve(guild_id, user.discord_id)
     if resolved["level"] <= 0 and not resolved["permissions"]:
@@ -199,6 +208,8 @@ async def optional_guild_context(
     `None` and fall back to whatever the guild has chosen to make public.
     """
     if user is None or not is_snowflake(guild_id):
+        return None
+    if await departments.department_of_server(guild_id):
         return None
 
     resolved = await permissions.resolve(guild_id, user.discord_id)
@@ -231,6 +242,7 @@ async def member_context(
     """
     if not is_snowflake(guild_id):
         raise HTTPException(status_code=404, detail="Unknown server.")
+    await _refuse_department(guild_id)
 
     resolved = await permissions.resolve(guild_id, user.discord_id)
     return GuildContext(

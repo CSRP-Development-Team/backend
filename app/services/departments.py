@@ -19,6 +19,7 @@ import re
 from typing import Any
 
 from app.core import db, permissions
+from app.core.cache import TtlCache
 from app.core.util import integer, new_id, now, text
 from app.services import discord
 
@@ -37,6 +38,8 @@ MAX_RANKS = 50
 MAX_ACCESS_ROLES = 25
 
 _COLOUR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+_servers: TtlCache[str] = TtlCache(ttl=30)
 
 
 def _clean_colour(value: Any) -> str:
@@ -131,9 +134,27 @@ async def update_details(document: dict, fields: dict) -> dict:
 
 async def remove(document: dict) -> None:
     await db.departments_col().delete_one({"_id": document["_id"]})
+    _servers.delete(text(document.get("guild_id")))
 
 
 # --- linking -----------------------------------------------------------------
+
+
+async def department_of_server(guild_id: str) -> str:
+    """The department a Discord server is linked to, or "" for any other server."""
+    guild_id = str(guild_id or "")
+    if not guild_id or not db.available():
+        return ""
+
+    cached = _servers.get(guild_id)
+    if cached is not None:
+        return cached
+
+    document = await db.departments_col().find_one({"guild_id": guild_id}, {"_id": 1})
+    value = str(document["_id"]) if document else ""
+    _servers.set(guild_id, value)
+    return value
+
 
 
 async def linkable_servers(main_guild_id: str, user_guilds: list[dict], discord_id: str) -> list[dict]:
@@ -175,12 +196,14 @@ async def link(document: dict, guild_id: str) -> None:
     await db.departments_col().update_one(
         {"_id": document["_id"]}, {"$set": {"guild_id": str(guild_id), "updated_at": now()}}
     )
+    _servers.delete(str(guild_id))
 
 
 async def unlink(document: dict) -> None:
     await db.departments_col().update_one(
         {"_id": document["_id"]}, {"$set": {"guild_id": "", "updated_at": now()}}
     )
+    _servers.delete(text(document.get("guild_id")))
 
 
 # --- access ------------------------------------------------------------------
