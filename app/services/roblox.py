@@ -116,7 +116,7 @@ async def friend_counts(user_id: str | int) -> dict[str, int]:
 ROBLOX_USERNAME = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 
 
-def _nickname_candidates(member: dict) -> list[str]:
+def nickname_candidates(member: dict) -> list[str]:
     """Roblox usernames worth trying from a member's Discord nickname.
 
     Most nicknames here are the bare username, but on duty they can carry a
@@ -160,7 +160,7 @@ async def name_for_discord(guild_id: str, discord_id: str) -> str:
     if not member:
         return ""
 
-    for candidate in _nickname_candidates(member):
+    for candidate in nickname_candidates(member):
         profile = await get_user_by_username(candidate)
         if profile and profile.get("name"):
             return str(profile["name"])

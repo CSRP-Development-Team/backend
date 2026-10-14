@@ -37,6 +37,7 @@ PERMISSIONS: dict[str, str] = {
     "deployments.host": "Host deployments",
     "deployments.manage": "End anybody's deployment, take deployments off quota and change attendance",
     "deployments.request": "Ask for a deployment",
+    "live.view": "See the department's members in game and on the map",
 }
 
 TEAMS = ("Police", "Sheriff", "Fire", "DOT", "Jail", "Civilian")
