@@ -15,7 +15,7 @@ from app.core import db
 from app.core.audit import record
 from app.core.auth import CurrentUser, ManagementGuild, hash_token
 from app.core.util import text
-from app.services import department_records, department_shifts, departments, discord
+from app.services import department_deployments, department_records, department_shifts, departments, discord
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +198,7 @@ async def department_overview(user: CurrentUser, department_id: str = Path()):
         "teams": list(departments.TEAMS),
         "shifts": department_shifts.settings(document),
         "records": department_records.settings(document),
+        "deployments": department_deployments.settings(document),
     }
 
 
@@ -245,12 +246,16 @@ async def save_department_settings(
         ranks = departments.clean_ranks(body.get("ranks"), role_ids)
         access_roles = departments.clean_access_roles(body.get("access_roles"), role_ids)
         extra: dict = {}
-        if "shifts" in body or "records" in body:
+        if {"shifts", "records", "deployments"} & set(body):
             channel_ids = {str(channel.get("id")) for channel in await discord.get_channels(guild_id) or []}
             if "shifts" in body:
                 extra["shifts"] = department_shifts.clean_settings(body.get("shifts"), role_ids, channel_ids)
             if "records" in body:
                 extra["records"] = department_records.clean_settings(body.get("records"), role_ids, channel_ids)
+            if "deployments" in body:
+                extra["deployments"] = department_deployments.clean_settings(
+                    body.get("deployments"), role_ids, channel_ids
+                )
         if "details" in body:
             document = await departments.update_details(document, body.get("details") or {})
     except ValueError as error:

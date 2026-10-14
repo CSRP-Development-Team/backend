@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.auth import CurrentUser, require_static_token
 from app.core.util import integer, text
+from app.services import department_deployments as deployments
 from app.services import department_shifts as shifts
 from app.services import departments, discord
 
@@ -143,12 +144,21 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
     config = shifts.settings(document)
     begin, finish = shifts.week(config, max(0, min(offset, 520)))
     found = await shifts.totals(department_id, begin, finish)
+    deployed = await deployments.totals(department_id, begin, finish)
+    targets = deployments.settings(document)
     running = {text(entry.get("user_id")) for entry in await shifts.all_active(department_id)}
-    people = await shifts.roster(document, list(found))
+    people = await shifts.roster(document, sorted(set(found) | set(deployed)))
 
     rows = []
     for user_id, person in people.items():
         total = found.get(user_id) or {"seconds": 0, "shifts": 0}
+        counted = deployed.get(user_id) or {"hosted": 0, "attended": 0}
+        can_host = "deployments.host" in departments.granted_by_roles(document, set(person.get("roles") or []))
+        goals = [
+            (config["quota"], total["seconds"]),
+            (targets["host_quota"] if can_host else 0, counted["hosted"]),
+            (targets["attend_quota"], counted["attended"]),
+        ]
         rows.append(
             {
                 "user_id": user_id,
@@ -160,7 +170,10 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
                 "callsign": person["callsign"],
                 "seconds": total["seconds"],
                 "shifts": total["shifts"],
-                "met_quota": bool(config["quota"]) and total["seconds"] >= config["quota"],
+                "hosted": counted["hosted"],
+                "can_host": can_host,
+                "attended": counted["attended"],
+                "met_quota": any(goal for goal, _ in goals) and all(value >= goal for goal, value in goals),
                 "on_duty": user_id in running,
             }
         )
@@ -170,6 +183,8 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
         "week_start": begin,
         "week_end": finish,
         "quota": config["quota"],
+        "host_quota": targets["host_quota"],
+        "attend_quota": targets["attend_quota"],
         "rows": rows,
         "permissions": sorted(held),
     }

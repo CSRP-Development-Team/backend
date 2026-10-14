@@ -34,6 +34,9 @@ PERMISSIONS: dict[str, str] = {
     "promotions.manage": "Promote and demote members ranked below you",
     "infractions.manage": "Issue and revoke infractions on members ranked below you",
     "appeals.manage": "Decide infraction appeals",
+    "deployments.host": "Host deployments",
+    "deployments.manage": "End anybody's deployment, take deployments off quota and change attendance",
+    "deployments.request": "Ask for a deployment",
 }
 
 TEAMS = ("Police", "Sheriff", "Fire", "DOT", "Jail", "Civilian")
@@ -239,7 +242,11 @@ async def access(document: dict, discord_id: str) -> set[str]:
     if not member:
         return set()
 
-    held = {str(role) for role in member.get("roles") or []}
+    return granted_by_roles(document, {str(role) for role in member.get("roles") or []})
+
+
+def granted_by_roles(document: dict, held: set[str]) -> set[str]:
+    """The permissions a set of roles gives through the access roles, owners aside."""
     granted: set[str] = set()
     for entry in document.get("access_roles") or []:
         if not isinstance(entry, dict):
@@ -317,6 +324,6 @@ def clean_access_roles(value: Any, role_ids: set[str]) -> list[dict]:
 async def save_settings(
     document: dict, ranks: list[dict], access_roles: list[dict], extra: dict | None = None
 ) -> None:
-    """Saves ranks and access roles, plus any feature settings in `extra` (shifts, records)."""
+    """Saves ranks and access roles, plus any feature settings in `extra` (shifts, records, deployments)."""
     changes: dict = {"ranks": ranks, "access_roles": access_roles, "updated_at": now(), **(extra or {})}
     await db.departments_col().update_one({"_id": document["_id"]}, {"$set": changes})

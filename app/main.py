@@ -16,6 +16,7 @@ from app.routers import (
     applications,
     audit,
     auth,
+    department_deployments,
     department_records,
     department_shifts,
     departments,
@@ -159,3 +160,5 @@ app.include_router(department_shifts.router)
 app.include_router(department_shifts.internal)
 app.include_router(department_records.router)
 app.include_router(department_records.internal)
+app.include_router(department_deployments.router)
+app.include_router(department_deployments.internal)
