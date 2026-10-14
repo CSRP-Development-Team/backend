@@ -31,6 +31,9 @@ PERMISSIONS: dict[str, str] = {
     "shifts.use": "Go on duty",
     "shifts.manage": "Manage anybody's shifts and duty time",
     "callsigns.manage": "Assign callsigns and answer callsign requests",
+    "promotions.manage": "Promote and demote members ranked below you",
+    "infractions.manage": "Issue and revoke infractions on members ranked below you",
+    "appeals.manage": "Decide infraction appeals",
 }
 
 TEAMS = ("Police", "Sheriff", "Fire", "DOT", "Jail", "Civilian")
@@ -212,17 +215,25 @@ async def unlink(document: dict) -> None:
 # --- access ------------------------------------------------------------------
 
 
+async def is_owner(document: dict, discord_id: str) -> bool:
+    """Management of the main server, or of the department's own server.
+
+    They hold every permission and are not bound by rank.
+    """
+    if await permissions.level_for(text(document.get("main_guild_id")), discord_id) >= permissions.MANAGEMENT:
+        return True
+    guild_id = text(document.get("guild_id"))
+    return bool(guild_id) and await permissions.level_for(guild_id, discord_id) >= permissions.MANAGEMENT
+
+
 async def access(document: dict, discord_id: str) -> set[str]:
     """Every permission this person holds in the department."""
-    if await permissions.level_for(text(document.get("main_guild_id")), discord_id) >= permissions.MANAGEMENT:
+    if await is_owner(document, discord_id):
         return set(PERMISSIONS)
 
     guild_id = text(document.get("guild_id"))
     if not guild_id:
         return set()
-
-    if await permissions.level_for(guild_id, discord_id) >= permissions.MANAGEMENT:
-        return set(PERMISSIONS)
 
     member = await discord.get_member(guild_id, discord_id)
     if not member:
@@ -304,9 +315,8 @@ def clean_access_roles(value: Any, role_ids: set[str]) -> list[dict]:
 
 
 async def save_settings(
-    document: dict, ranks: list[dict], access_roles: list[dict], shifts: dict | None = None
+    document: dict, ranks: list[dict], access_roles: list[dict], extra: dict | None = None
 ) -> None:
-    changes: dict = {"ranks": ranks, "access_roles": access_roles, "updated_at": now()}
-    if shifts is not None:
-        changes["shifts"] = shifts
+    """Saves ranks and access roles, plus any feature settings in `extra` (shifts, records)."""
+    changes: dict = {"ranks": ranks, "access_roles": access_roles, "updated_at": now(), **(extra or {})}
     await db.departments_col().update_one({"_id": document["_id"]}, {"$set": changes})
