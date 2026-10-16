@@ -17,6 +17,7 @@ and is only terminated when somebody does it from the ledger. Either way a
 termination is recorded, so the ledger can show who has been terminated.
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -250,16 +251,18 @@ async def ledger(guild_id: str, actor_level: int = 0) -> list[dict]:
             },
         )
 
+    async def level_of(user_id: str) -> int:
+        member = roster.get(user_id)
+        return await permissions.level_from_roles(guild_id, user_id, member.get("roles")) if member else 0
+
+    levels = dict(zip(grouped, await asyncio.gather(*(level_of(user_id) for user_id in grouped))))
+
     rows = []
     for entry in grouped.values():
         raw = tier_for(entry["points"], config)
         record = terminated.get(entry["user_id"])
         member = roster.get(entry["user_id"]) or {}
-        target_level = (
-            await permissions.level_from_roles(guild_id, entry["user_id"], member.get("roles"))
-            if member
-            else 0
-        )
+        target_level = levels[entry["user_id"]]
         refusal = may_terminate(actor_level, target_level)
         # Records made before the level was stored fall back to the member's
         # current level, the same way the reinstate action itself does.
