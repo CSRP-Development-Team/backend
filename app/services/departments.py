@@ -61,6 +61,26 @@ def _ids(value: Any) -> list[str]:
     return [str(entry) for entry in value or [] if str(entry).isdigit()]
 
 
+# A rank's own quotas: seconds on duty, deployments hosted and attended. None
+# leaves the department's quota in place, 0 exempts the rank.
+RANK_QUOTAS = {"quota": 7 * 24 * 3600, "host_quota": 50, "attend_quota": 50}
+
+
+def _rank_quota(value: Any, limit: int) -> int | None:
+    if value is None or value == "":
+        return None
+    return min(limit, max(0, integer(value)))
+
+
+def _rank(rank: dict) -> dict:
+    return {
+        "id": text(rank.get("id")),
+        "name": text(rank.get("name")),
+        "role_id": text(rank.get("role_id")),
+        **{key: _rank_quota(rank.get(key), limit) for key, limit in RANK_QUOTAS.items()},
+    }
+
+
 def serialise(document: dict) -> dict:
     return {
         "id": str(document.get("_id", "")),
@@ -70,11 +90,7 @@ def serialise(document: dict) -> dict:
         "short_name": text(document.get("short_name")),
         "colour": _clean_colour(document.get("colour")),
         "team": text(document.get("team")),
-        "ranks": [
-            {"id": text(rank.get("id")), "name": text(rank.get("name")), "role_id": text(rank.get("role_id"))}
-            for rank in document.get("ranks") or []
-            if isinstance(rank, dict)
-        ],
+        "ranks": [_rank(rank) for rank in document.get("ranks") or [] if isinstance(rank, dict)],
         "access_roles": [
             {
                 "id": text(entry.get("id")),
@@ -292,7 +308,7 @@ def clean_ranks(value: Any, role_ids: set[str]) -> list[dict]:
         if role_id in seen:
             raise ValueError("Two ranks cannot share a role.")
         seen.add(role_id)
-        ranks.append({"id": text(entry.get("id")) or new_id(), "name": name, "role_id": role_id})
+        ranks.append(_rank({**entry, "id": text(entry.get("id")) or new_id(), "name": name, "role_id": role_id}))
         if len(ranks) > MAX_RANKS:
             raise ValueError(f"A department can have up to {MAX_RANKS} ranks.")
     return ranks

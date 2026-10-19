@@ -56,12 +56,13 @@ async def _state(document: dict, user_id: str, held: set[str]) -> dict:
     begin, finish = shifts.week(config)
     mine = (await shifts.totals(department_id, begin, finish)).get(user_id) or {"seconds": 0, "shifts": 0}
     current = await shifts.active(department_id, user_id)
-    usable = shifts.usable_types(config, await shifts.member_roles(document, user_id)) if config["types"] else []
+    roles = await shifts.member_roles(document, user_id)
+    usable = shifts.usable_types(config, roles) if config["types"] else []
     return {
         "active": shifts.serialise(current) if current else None,
         "week_seconds": mine["seconds"],
         "week_shifts": mine["shifts"],
-        "quota": config["quota"],
+        "quota": shifts.quotas(document, roles)["quota"],
         "week_start": begin,
         "week_end": finish,
         "types": _type_choices(usable),
@@ -146,6 +147,10 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
     found = await shifts.totals(department_id, begin, finish)
     deployed = await deployments.totals(department_id, begin, finish)
     targets = deployments.settings(document)
+    by_rank = any(
+        isinstance(rank, dict) and any(rank.get(key) is not None for key in departments.RANK_QUOTAS)
+        for rank in document.get("ranks") or []
+    )
     running = {text(entry.get("user_id")) for entry in await shifts.all_active(department_id)}
     people = await shifts.roster(document, sorted(set(found) | set(deployed)))
 
@@ -153,11 +158,13 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
     for user_id, person in people.items():
         total = found.get(user_id) or {"seconds": 0, "shifts": 0}
         counted = deployed.get(user_id) or {"hosted": 0, "attended": 0}
-        can_host = "deployments.host" in departments.granted_by_roles(document, set(person.get("roles") or []))
+        roles = set(person.get("roles") or [])
+        can_host = "deployments.host" in departments.granted_by_roles(document, roles)
+        owed = shifts.quotas(document, roles)
         goals = [
-            (config["quota"], total["seconds"]),
-            (targets["host_quota"] if can_host else 0, counted["hosted"]),
-            (targets["attend_quota"], counted["attended"]),
+            (owed["quota"], total["seconds"]),
+            (owed["host_quota"] if can_host else 0, counted["hosted"]),
+            (owed["attend_quota"], counted["attended"]),
         ]
         rows.append(
             {
@@ -173,6 +180,9 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
                 "hosted": counted["hosted"],
                 "can_host": can_host,
                 "attended": counted["attended"],
+                "quota": owed["quota"],
+                "host_quota": owed["host_quota"] if can_host else 0,
+                "attend_quota": owed["attend_quota"],
                 "met_quota": any(goal for goal, _ in goals) and all(value >= goal for goal, value in goals),
                 "on_duty": user_id in running,
             }
@@ -185,6 +195,7 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
         "quota": config["quota"],
         "host_quota": targets["host_quota"],
         "attend_quota": targets["attend_quota"],
+        "by_rank": by_rank,
         "rows": rows,
         "permissions": sorted(held),
     }

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from app.core import db
 from app.core.util import integer, new_id, now, text
-from app.services import botipc, discord
+from app.services import botipc, department_deployments, discord
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +119,31 @@ def clean_settings(value: Any, role_ids: set[str], channel_ids: set[str]) -> dic
         "time_zone": zone,
         "quota": min(MAX_QUOTA, max(0, integer(raw.get("quota")))),
     }
+
+
+def quotas(document: dict, roles: set[str]) -> dict:
+    """What a member owes this week: seconds on duty, deployments hosted and attended.
+
+    Their highest rank's own quota wins where it sets one, and the department's
+    applies otherwise. A rank set to 0 is exempt.
+    """
+    found = {
+        "quota": settings(document)["quota"],
+        "host_quota": department_deployments.settings(document)["host_quota"],
+        "attend_quota": department_deployments.settings(document)["attend_quota"],
+    }
+    rank = next(
+        (
+            entry
+            for entry in document.get("ranks") or []
+            if isinstance(entry, dict) and text(entry.get("role_id")) in roles
+        ),
+        None,
+    )
+    for key in found:
+        if rank and rank.get(key) is not None:
+            found[key] = max(0, integer(rank.get(key)))
+    return found
 
 
 # --- time --------------------------------------------------------------------

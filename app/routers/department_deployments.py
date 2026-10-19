@@ -123,10 +123,10 @@ async def deployment_overview(user: CurrentUser, department_id: str = Path(), be
         return _refused()
 
     department_id = text(document.get("_id"))
-    config = deployments.settings(document)
     begin, finish = shifts.week(shifts.settings(document))
     mine = (await deployments.totals(department_id, begin, finish)).get(user.discord_id) or {"hosted": 0, "attended": 0}
     running = await deployments.active(department_id)
+    owed = shifts.quotas(document, await shifts.member_roles(document, user.discord_id))
     past = await deployments.history(department_id, max(0, before))
 
     return {
@@ -135,8 +135,8 @@ async def deployment_overview(user: CurrentUser, department_id: str = Path(), be
         "me": {
             **mine,
             "user_id": user.discord_id,
-            "host_quota": config["host_quota"] if "deployments.host" in held else 0,
-            "attend_quota": config["attend_quota"],
+            "host_quota": owed["host_quota"] if "deployments.host" in held else 0,
+            "attend_quota": owed["attend_quota"],
         },
         "request_ready": deployments.request_ready(document),
         "permissions": sorted(held),
