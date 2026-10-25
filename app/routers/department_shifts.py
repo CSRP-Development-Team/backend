@@ -135,12 +135,8 @@ async def shift_action(
     return {"ok": True, "me": await _state(document, user.discord_id, held)}
 
 
-@router.get("/Departments/{department_id}/Week")
-async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int = Query(default=0)):
-    document, held, refused = await _open(department_id, user.discord_id, "department.view")
-    if refused:
-        return refused
-
+async def _week_board(document: dict, offset: int) -> dict:
+    """Every member's time and deployments for one week, most time first."""
     department_id = text(document.get("_id"))
     config = shifts.settings(document)
     begin, finish = shifts.week(config, max(0, min(offset, 520)))
@@ -197,8 +193,16 @@ async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int
         "attend_quota": targets["attend_quota"],
         "by_rank": by_rank,
         "rows": rows,
-        "permissions": sorted(held),
     }
+
+
+@router.get("/Departments/{department_id}/Week")
+async def shift_week(user: CurrentUser, department_id: str = Path(), offset: int = Query(default=0)):
+    document, held, refused = await _open(department_id, user.discord_id, "department.view")
+    if refused:
+        return refused
+
+    return {**await _week_board(document, offset), "permissions": sorted(held)}
 
 
 @router.get("/Departments/{department_id}/History/{user_id}")
@@ -328,7 +332,7 @@ async def department_channels(user: CurrentUser, department_id: str = Path()):
 async def bot_duty(body: dict = Body(default_factory=dict)):
     """The duty command in a department server.
 
-    `action` is `status`, `start`, `break`, `end` or `online`. A member without
+    `action` is `status`, `start`, `break`, `end`, `online` or `leaderboard`. A member without
     the permission is refused here too, so the bot never decides access itself.
     """
     guild_id = text(body.get("guild_id"))
@@ -356,6 +360,9 @@ async def bot_duty(body: dict = Body(default_factory=dict)):
 
     if action == "online":
         return {**payload, "active": await _on_duty(document)}
+
+    if action == "leaderboard":
+        return {**payload, **await _week_board(document, integer(body.get("offset")))}
 
     if action != "status":
         if "shifts.use" not in held:
