@@ -8,12 +8,14 @@ never a user session.
 import logging
 
 from fastapi import APIRouter, Body, Depends, Path, Query
+from fastapi.responses import JSONResponse
 
 from app.core import db, permissions
 from app.core.auth import require_static_token
 from app.core.events import broker
 from app.core.util import integer, new_id, now, text
-from app.services import discord, todo
+from app.services import discord, erlc, todo
+from app.services.erlc import ErlcUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -136,3 +138,37 @@ async def internal_resolve_todo(
     )
 
     return {"ok": status == 200, "status": status, "message": message}
+
+
+@router.get("/Internal/{guild_id}/ErlcPlayers")
+async def internal_erlc_players(guild_id: str = Path()):
+    """The live player list and counts, for the public API.
+
+    Read through the same snapshot the panel uses, so the public API shares its
+    cache and rate limit handling instead of calling ER:LC on its own.
+    """
+    try:
+        body = await erlc.snapshot(guild_id)
+    except ErlcUnavailable as error:
+        return JSONResponse({"message": error.message}, status_code=error.status)
+
+    players = []
+    for entry in erlc.rows(body, "Players"):
+        parsed = erlc.player_entry(entry)
+        players.append(
+            {
+                "Player": text(entry.get("Player")),
+                "Permission": parsed["Permission"],
+                "Callsign": parsed["Callsign"],
+                "Team": parsed["Team"],
+            }
+        )
+
+    queue = body.get("Queue")
+
+    return {
+        "Players": players,
+        "CurrentPlayers": integer(body.get("CurrentPlayers")) or len(players),
+        "MaxPlayers": integer(body.get("MaxPlayers")),
+        "QueueCount": len(queue) if isinstance(queue, list) else 0,
+    }
