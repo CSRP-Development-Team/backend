@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from app.core.auth import CurrentUser, require_static_token
 from app.core.util import integer, text
 from app.services import department_deployments as deployments
+from app.services import department_loas as loas
 from app.services import department_shifts as shifts
 from app.services import departments, discord
 
@@ -148,7 +149,8 @@ async def _week_board(document: dict, offset: int) -> dict:
         for rank in document.get("ranks") or []
     )
     running = {text(entry.get("user_id")) for entry in await shifts.all_active(department_id)}
-    people = await shifts.roster(document, sorted(set(found) | set(deployed)))
+    away = await loas.on_leave(department_id, begin, finish)
+    people = await shifts.roster(document, sorted(set(found) | set(deployed) | away))
 
     rows = []
     for user_id, person in people.items():
@@ -157,6 +159,8 @@ async def _week_board(document: dict, offset: int) -> dict:
         roles = set(person.get("roles") or [])
         can_host = "deployments.host" in departments.granted_by_roles(document, roles)
         owed = shifts.quotas(document, roles)
+        if user_id in away:
+            owed = {key: 0 for key in owed}
         goals = [
             (owed["quota"], total["seconds"]),
             (owed["host_quota"] if can_host else 0, counted["hosted"]),
@@ -181,6 +185,7 @@ async def _week_board(document: dict, offset: int) -> dict:
                 "attend_quota": owed["attend_quota"],
                 "met_quota": any(goal for goal, _ in goals) and all(value >= goal for goal, value in goals),
                 "on_duty": user_id in running,
+                "on_leave": user_id in away,
             }
         )
     rows.sort(key=lambda row: (-row["seconds"], row["rank_index"], row["name"].lower()))

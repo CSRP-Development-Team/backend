@@ -18,6 +18,7 @@ from app.routers import (
     auth,
     department_deployments,
     department_live,
+    department_loas,
     department_records,
     department_shifts,
     departments,
@@ -164,3 +165,4 @@ app.include_router(department_records.internal)
 app.include_router(department_deployments.router)
 app.include_router(department_deployments.internal)
 app.include_router(department_live.router)
+app.include_router(department_loas.internal)

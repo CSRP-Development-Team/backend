@@ -38,6 +38,7 @@ PERMISSIONS: dict[str, str] = {
     "deployments.manage": "End anybody's deployment, take deployments off quota and change attendance",
     "deployments.request": "Ask for a deployment",
     "live.view": "See the department's members in game and on the map",
+    "loa.manage": "Accept, deny and end leaves of absence",
 }
 
 TEAMS = ("Police", "Sheriff", "Fire", "DOT", "Jail", "Civilian")
@@ -341,6 +342,6 @@ def clean_access_roles(value: Any, role_ids: set[str]) -> list[dict]:
 async def save_settings(
     document: dict, ranks: list[dict], access_roles: list[dict], extra: dict | None = None
 ) -> None:
-    """Saves ranks and access roles, plus any feature settings in `extra` (shifts, records, deployments)."""
+    """Saves ranks and access roles, plus any feature settings in `extra` (shifts, records, deployments, loas)."""
     changes: dict = {"ranks": ranks, "access_roles": access_roles, "updated_at": now(), **(extra or {})}
     await db.departments_col().update_one({"_id": document["_id"]}, {"$set": changes})

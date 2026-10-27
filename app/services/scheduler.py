@@ -1,7 +1,8 @@
 """Background work the panel needs running whether or not anyone is watching.
 
-Two jobs run here: answering To Do items whose countdown ran out, and closing
-shift waves that have reached their end. A kicked player rejoining has to be
+Three jobs run here: answering To Do items whose countdown ran out, closing
+shift waves that have reached their end, and starting and ending department
+leaves of absence on time. A kicked player rejoining has to be
 dealt with even when every staff member has the panel closed, and a wave has to
 close on time whether or not anyone is watching, so neither decision can live in
 a browser.
@@ -14,7 +15,7 @@ import asyncio
 import logging
 
 from app.core.util import text
-from app.services import todo, waves
+from app.services import department_loas, todo, waves
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,13 @@ async def _loop() -> None:
             raise
         except Exception:
             logger.exception("shift wave sweep failed")
+
+        try:
+            await department_loas.sweep()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("department leave sweep failed")
 
         await asyncio.sleep(TICK_SECONDS)
 
