@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from tests.conftest import GUILD, USER
@@ -37,6 +39,44 @@ async def test_guilds_are_filtered_to_bot_guilds(client, auth_headers):
     assert len(guilds) == 1
     assert guilds[0]["ID"] == GUILD
     assert guilds[0]["PermissionLevel"] == 3
+
+
+async def test_expired_discord_token_is_refreshed(client, auth_headers):
+    listed = [{"id": GUILD, "name": "Test Server", "icon": ""}]
+    guilds = AsyncMock(side_effect=[(401, None), (200, listed)])
+    renewed = AsyncMock(return_value={"access_token": "fresh", "refresh_token": "next"})
+
+    with discord_stubs(), patch("app.services.discord.current_guilds", guilds), patch(
+        "app.services.discord.refresh_token", renewed
+    ):
+        response = await client.get("/Users/ForceGuilds", headers=auth_headers)
+
+    assert response.status_code == 200
+    assert [entry["ID"] for entry in response.json()["Guilds"]] == [GUILD]
+    renewed.assert_awaited_once_with("refresh")
+    assert guilds.await_args_list[-1].args == ("fresh",)
+
+
+async def test_refused_refresh_asks_to_sign_in_again(client, auth_headers):
+    with discord_stubs(), patch(
+        "app.services.discord.current_guilds", AsyncMock(return_value=(401, None))
+    ), patch("app.services.discord.refresh_token", AsyncMock(return_value=None)):
+        response = await client.get("/Users/ForceGuilds", headers=auth_headers)
+
+    assert response.status_code == 401
+
+
+async def test_discord_failure_is_not_cached_as_no_servers(client, auth_headers):
+    with discord_stubs(), patch(
+        "app.services.discord.current_guilds", AsyncMock(return_value=(503, None))
+    ):
+        failed = await client.get("/Users/Guilds", headers=auth_headers)
+
+    with discord_stubs():
+        recovered = await client.get("/Users/Guilds", headers=auth_headers)
+
+    assert failed.status_code == 502
+    assert [entry["ID"] for entry in recovered.json()["Guilds"]] == [GUILD]
 
 
 async def test_affiliates_allowlist_covers_every_bot_guild(client):

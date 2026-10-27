@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import secrets
@@ -54,6 +55,54 @@ async def create_session(user: dict, oauth: dict | None = None) -> str:
     }
     await db.panel_sessions_col().insert_one(document)
     return token
+
+
+_refreshing: dict[str, asyncio.Lock] = {}
+
+
+async def session_guilds(token: str) -> list[dict]:
+    """The servers the signed in member is in, read with their Discord token.
+
+    Discord tokens expire after about a week, well before a session does, so an
+    expired one is refreshed and saved. Anything that still fails raises rather
+    than returning no servers, so a failure is never cached as an empty list.
+    """
+    hashed = hash_token(token)
+    document = await db.panel_sessions_col().find_one({"token": hashed}) if db.available() else None
+    access_token = (document or {}).get("access_token", "")
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Sign in again to load your servers.")
+
+    status, found = await discord.current_guilds(access_token)
+    if status == 401:
+        # Discord replaces the refresh token on every use, so two requests must
+        # not both spend it. The second waits and reads what the first saved.
+        async with _refreshing.setdefault(hashed, asyncio.Lock()):
+            document = await db.panel_sessions_col().find_one({"token": hashed}) or {}
+            if document.get("access_token") and document["access_token"] != access_token:
+                access_token = document["access_token"]
+            else:
+                renewed = await discord.refresh_token(document.get("refresh_token") or "")
+                if not renewed or not renewed.get("access_token"):
+                    raise HTTPException(status_code=401, detail="Sign in again to load your servers.")
+                access_token = renewed["access_token"]
+                await db.panel_sessions_col().update_one(
+                    {"token": hashed},
+                    {
+                        "$set": {
+                            "access_token": access_token,
+                            "refresh_token": renewed.get("refresh_token") or document.get("refresh_token", ""),
+                        }
+                    },
+                )
+        _refreshing.pop(hashed, None)
+        status, found = await discord.current_guilds(access_token)
+
+    if found is None:
+        if status == 401:
+            raise HTTPException(status_code=401, detail="Sign in again to load your servers.")
+        raise HTTPException(status_code=502, detail="Discord did not return your servers, try again shortly.")
+    return found
 
 
 async def destroy_session(token: str) -> None:

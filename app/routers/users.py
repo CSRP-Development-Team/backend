@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import BaseModel
 
 from app.core import db, permissions
-from app.core.auth import CurrentUser, hash_token, session_cache
+from app.core.auth import CurrentUser, session_cache, session_guilds
 from app.core.cache import TtlCache
 from app.core.util import integer, is_snowflake, now, text
 from app.services import departments, discord, roblox, settings as settings_service
@@ -84,17 +84,10 @@ async def _application_access(guild_id: str, user_id: str) -> bool:
 
 
 async def _build_guilds(user: CurrentUser) -> list[dict]:
-    document = (
-        await db.panel_sessions_col().find_one({"token": hash_token(user.token)})
-        if db.available()
-        else None
-    )
-    access_token = (document or {}).get("access_token", "")
-
     mutual: list[dict] = []
     bot_guilds = set(await discord.get_bot_guild_ids())
 
-    user_guilds = await discord.current_guilds(access_token) if access_token else []
+    user_guilds = await session_guilds(user.token)
     candidates = [entry for entry in user_guilds if str(entry.get("id")) in bot_guilds]
 
     pinned_ids: set[str] = set()

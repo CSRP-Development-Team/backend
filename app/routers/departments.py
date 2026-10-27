@@ -11,9 +11,8 @@ import logging
 from fastapi import APIRouter, Body, Path
 from fastapi.responses import JSONResponse
 
-from app.core import db
 from app.core.audit import record
-from app.core.auth import CurrentUser, ManagementGuild, hash_token
+from app.core.auth import CurrentUser, ManagementGuild, session_guilds
 from app.core.util import text
 from app.services import department_deployments, department_records, department_shifts, departments, discord
 
@@ -53,12 +52,6 @@ async def _with_server(document: dict) -> dict:
     return payload
 
 
-async def _user_guilds(token: str) -> list[dict]:
-    document = await db.panel_sessions_col().find_one({"token": hash_token(token)})
-    access_token = (document or {}).get("access_token", "")
-    return await discord.current_guilds(access_token) if access_token else []
-
-
 # --- the main server's management ---------------------------------------------
 
 
@@ -88,7 +81,7 @@ async def create_department(context: ManagementGuild, body: dict = Body(default_
 @router.get("/{guild_id}/Departments/Linkable")
 async def linkable_servers(context: ManagementGuild) -> dict:
     servers = await departments.linkable_servers(
-        context.guild_id, await _user_guilds(context.user.token), context.discord_id
+        context.guild_id, await session_guilds(context.user.token), context.discord_id
     )
     return {"servers": servers}
 
@@ -133,7 +126,7 @@ async def link_department(
 
     server_id = str(body.get("server_id") or "")
     allowed = await departments.linkable_servers(
-        context.guild_id, await _user_guilds(context.user.token), context.discord_id
+        context.guild_id, await session_guilds(context.user.token), context.discord_id
     )
     if server_id not in {entry["id"] for entry in allowed}:
         return JSONResponse(

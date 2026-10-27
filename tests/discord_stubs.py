@@ -41,7 +41,7 @@ def discord_stubs():
         patch("app.services.discord.get_bot_guild_ids", AsyncMock(return_value=[GUILD])),
         patch(
             "app.services.discord.current_guilds",
-            AsyncMock(return_value=[{"id": GUILD, "name": "Test Server", "icon": "iconhash"}]),
+            AsyncMock(return_value=(200, [{"id": GUILD, "name": "Test Server", "icon": "iconhash"}])),
         ),
         patch(
             "app.services.discord.get_user",

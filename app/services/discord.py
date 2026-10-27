@@ -297,22 +297,27 @@ async def refresh_token(token: str) -> dict | None:
     return response.json() if response.status_code < 400 else None
 
 
-async def _bearer(path: str, access_token: str) -> Any:
+async def _bearer_status(path: str, access_token: str) -> tuple[int, Any]:
+    """A user token call with the status, 0 when Discord could not be reached."""
     try:
         response = await _client().get(path, headers={"Authorization": f"Bearer {access_token}"})
     except httpx.HTTPError as exc:
         logger.warning("discord bearer GET %s failed: %s", path, exc)
-        return None
+        return 0, None
     if response.status_code >= 400:
         logger.warning("discord bearer GET %s responded %s", path, response.status_code)
-        return None
-    return response.json()
+        return response.status_code, None
+    return response.status_code, response.json()
+
+
+async def _bearer(path: str, access_token: str) -> Any:
+    return (await _bearer_status(path, access_token))[1]
 
 
 async def current_user(access_token: str) -> dict | None:
     return await _bearer("/users/@me", access_token)
 
 
-async def current_guilds(access_token: str) -> list[dict]:
-    result = await _bearer("/users/@me/guilds", access_token)
-    return result or []
+async def current_guilds(access_token: str) -> tuple[int, list[dict] | None]:
+    status, result = await _bearer_status("/users/@me/guilds", access_token)
+    return status, result if isinstance(result, list) else None
