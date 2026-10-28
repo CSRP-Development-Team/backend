@@ -374,16 +374,18 @@ async def submit_response(context: Member, application_id: str = Path(), body: d
     }
     await db.responses_col().insert_one(document)
 
-    await botipc.notify(
-        "/notify_new_application",
-        {
-            "guild_id": int(context.guild_id),
-            "application_id": application_id,
-            "response_id": identifier,
-            "user_id": int(context.discord_id),
-            "ApplicationName": text(form.get("title")),
-        },
-    )
+    alert_channel = text(form.get("alertChannel"))
+    if alert_channel.isdigit():
+        await botipc.notify(
+            "/notify_new_application",
+            {
+                "guild_id": int(context.guild_id),
+                "channel_id": int(alert_channel),
+                "user_id": int(context.discord_id),
+                "application_name": text(form.get("title")),
+                "ping_roles": [str(role) for role in form.get("alertRoles") or []],
+            },
+        )
 
     return {"ok": True, "responseID": identifier}
 
@@ -421,6 +423,24 @@ def _grade(form: dict, answers: dict) -> dict | None:
     return {"total": total, "max": maximum, "passed": total >= minimum, "marks": marks}
 
 
+def _decision(form: dict, document: dict, status: str, reason: str) -> tuple[str, dict]:
+    """The bot route and the body it reads to DM the applicant and change their roles."""
+    approved = status == "approved"
+    embeds = form.get("decisionEmbeds") if isinstance(form.get("decisionEmbeds"), dict) else {}
+    return "/approve_application" if approved else "/deny_application", {
+        "user": int(document.get("discordID", 0)),
+        "guild": int(document.get("guildID", 0)),
+        "roles": [str(role) for role in form.get("rolesAddedOnApproval") or []] if approved else [],
+        "remove_roles": [
+            str(role) for role in form.get("rolesRemovedOnApproval" if approved else "rolesRemovedOnDenial") or []
+        ],
+        "submitted": integer(document.get("submittedEpoch"), now()),
+        "note": reason or "Not provided.",
+        "application_name": text(form.get("title")),
+        "message": embeds.get("acceptDM" if approved else "denyDM") or None,
+    }
+
+
 async def _review(context: Guild, response_id: str, status: str, body: dict):
     document = await db.responses_col().find_one(
         {"_id": response_id, "guildID": context.guild_id}
@@ -453,16 +473,7 @@ async def _review(context: Guild, response_id: str, status: str, body: dict):
     )
 
     if not staged:
-        await botipc.notify(
-            "/approve_application" if status == "approved" else "/deny_application",
-            {
-                "guild_id": int(context.guild_id),
-                "application_id": document.get("applicationID"),
-                "response_id": response_id,
-                "user_id": int(document.get("discordID", 0)),
-                "reason": text(body.get("reason")),
-            },
-        )
+        await botipc.notify(*_decision(form, document, status, text(body.get("reason"))[:2000]))
 
     await record(
         context.guild_id, context.discord_id, context.username, context.level,
@@ -510,7 +521,18 @@ async def add_comment(context: Guild, response_id: str = Path(), body: dict = Bo
 async def delete_response(context: Guild, response_id: str = Path()):
     context.require(permissions.MANAGEMENT, permissions.manage_key(SECTION))
 
-    await db.responses_col().delete_one({"_id": response_id, "guildID": context.guild_id})
+    document = await db.responses_col().find_one_and_delete({"_id": response_id, "guildID": context.guild_id})
+    if document:
+        await record(
+            context.guild_id, context.discord_id, context.username, context.level,
+            "Deleted an application response", f"/dashboard/{SECTION}",
+            {
+                "response_id": response_id,
+                "application_id": text(document.get("applicationID")),
+                "applicant": text(document.get("discordID")),
+                "status": text(document.get("reviewStatus")),
+            },
+        )
     return {"ok": True}
 
 
@@ -518,6 +540,7 @@ async def delete_response(context: Guild, response_id: str = Path()):
 async def unstage_responses(context: Guild, application_id: str = Path()):
     context.require(permissions.MANAGEMENT, permissions.manage_key(SECTION))
 
+    form = await db.applications_col().find_one({"_id": application_id, "guildID": context.guild_id}) or {}
     cursor = db.responses_col().find(
         {"applicationID": application_id, "guildID": context.guild_id, "staged": True}
     )
@@ -528,16 +551,7 @@ async def unstage_responses(context: Guild, application_id: str = Path()):
         if status not in ("approved", "denied"):
             continue
 
-        await botipc.notify(
-            "/approve_application" if status == "approved" else "/deny_application",
-            {
-                "guild_id": int(context.guild_id),
-                "application_id": application_id,
-                "response_id": str(document["_id"]),
-                "user_id": int(document.get("discordID", 0)),
-                "reason": text(document.get("reason")),
-            },
-        )
+        await botipc.notify(*_decision(form, document, status, text(document.get("reason"))))
         published += 1
 
     await db.responses_col().update_many(

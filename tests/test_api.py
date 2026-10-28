@@ -1678,3 +1678,45 @@ async def test_a_gap_beyond_the_limit_measures_nothing(client, session_token):
         await scanner.tick(GUILD)
 
     assert scanner.flags_for(GUILD) == {}
+
+
+async def test_decisions_reach_the_bot_in_its_shape(client, auth_headers):
+    with discord_stubs():
+        created = await client.post(f"/{GUILD}/CreateApplication", headers=auth_headers, json={"title": "Staff"})
+        application_id = created.json()["id"]
+        await client.patch(
+            f"/{GUILD}/{application_id}/SaveApplication",
+            headers=auth_headers,
+            json={
+                "acceptingResponses": True,
+                "alertChannel": "777",
+                "alertRoles": ["888"],
+                "rolesAddedOnApproval": ["111"],
+                "rolesRemovedOnDenial": ["222"],
+                "decisionEmbeds": {"denyDM": {"content": "Sorry {user}"}},
+            },
+        )
+
+        with patch("app.services.botipc.notify", AsyncMock(return_value=True)) as notified:
+            submitted = await client.post(
+                f"/{GUILD}/{application_id}/SubmitResponse", headers=auth_headers, json={"answers": {}}
+            )
+            path, alert = notified.await_args.args
+            assert path == "/notify_new_application"
+            assert alert["channel_id"] == 777 and alert["application_name"] == "Staff"
+            assert alert["ping_roles"] == ["888"]
+
+            response_id = submitted.json()["responseID"]
+            await client.post(
+                f"/{GUILD}/{response_id}/DenyApplication", headers=auth_headers, json={"reason": "Not yet"}
+            )
+            path, decision = notified.await_args.args
+
+        assert path == "/deny_application"
+        assert decision["user"] == int(USER) and decision["guild"] == int(GUILD)
+        assert decision["roles"] == [] and decision["remove_roles"] == ["222"]
+        assert decision["note"] == "Not yet" and decision["application_name"] == "Staff"
+        assert decision["message"] == {"content": "Sorry {user}"} and decision["submitted"] > 0
+
+        deleted = await client.delete(f"/{GUILD}/{response_id}/DeleteResponse", headers=auth_headers)
+        assert deleted.status_code == 200
