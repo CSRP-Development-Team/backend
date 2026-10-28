@@ -381,8 +381,16 @@ async def test_application_flow(client, auth_headers):
         reviewed = await client.get(
             f"/{GUILD}/{application_id}/GetAllResponses", headers=auth_headers
         )
+        await client.post(
+            f"/{GUILD}/{response_id}/AddComment", headers=auth_headers, json={"content": "Good answers"}
+        )
+        history = await client.get(f"/{GUILD}/ApplicationHistory", headers=auth_headers)
 
     assert reviewed.json()["responses"][0]["reviewStatus"] == "approved"
+    past = history.json()["responses"][0]
+    assert past["applicationID"] == application_id and past["reason"] == "Welcome"
+    assert past["reviewedBy"]["discordID"] and past["reviewedAt"]
+    assert past["comments"][0]["content"] == "Good answers"
 
 
 async def test_closed_application_rejects_submissions(client, auth_headers):

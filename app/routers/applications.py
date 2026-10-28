@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["applications"])
 
 SECTION = "applications"
+HISTORY_LIMIT = 2000
 
 
 def _form(document: dict) -> dict:
@@ -152,6 +153,18 @@ async def _reviewer_anywhere(guild_id: str, user_id: str) -> bool:
     return False
 
 
+async def _reviewable_forms(context, documents: list[dict]) -> list[dict]:
+    if context.at_least(permissions.MANAGEMENT):
+        return documents
+    member = await discord.get_member(context.guild_id, context.discord_id)
+    member_roles = {str(entry) for entry in (member or {}).get("roles", [])}
+    return [
+        document
+        for document in documents
+        if {str(entry) for entry in document.get("editorRoles") or []} & member_roles
+    ]
+
+
 @router.get("/{guild_id}/GetAllApplications")
 async def all_applications(context: Guild) -> dict:
     reviewer = await _reviewer_anywhere(context.guild_id, context.discord_id)
@@ -263,6 +276,24 @@ async def all_responses(context: Guild, application_id: str = Path()) -> dict:
 
     cursor = db.responses_col().find({"applicationID": application_id}).sort("submittedAt", -1)
     documents = await cursor.to_list(length=None)
+    return {"responses": [_response(entry) for entry in documents]}
+
+
+@router.get("/{guild_id}/ApplicationHistory")
+async def application_history(context: Guild) -> dict:
+    """Every response to the forms this person may review, latest first, with
+    the decision, the reason, who made it and the reviewers' comments."""
+    cursor = db.applications_col().find({"guildID": context.guild_id}, {"editorRoles": 1})
+    forms = await _reviewable_forms(context, await cursor.to_list(length=None))
+    if not forms:
+        return {"responses": []}
+
+    cursor = (
+        db.responses_col()
+        .find({"guildID": context.guild_id, "applicationID": {"$in": [str(form["_id"]) for form in forms]}})
+        .sort("submittedEpoch", -1)
+    )
+    documents = await cursor.to_list(length=HISTORY_LIMIT)
     return {"responses": [_response(entry) for entry in documents]}
 
 
