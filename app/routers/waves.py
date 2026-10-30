@@ -7,7 +7,7 @@ from app.core import db, permissions
 from app.core.audit import record
 from app.core.auth import Guild
 from app.core.events import broker
-from app.core.util import integer, now
+from app.core.util import integer, now, text
 from app.services import botipc, inactivity as inactivity_service, shifts as shift_service, waves as wave_service
 
 logger = logging.getLogger(__name__)
@@ -173,6 +173,30 @@ async def void_inactivity_point(context: Guild, point_id: str = Path()):
         context.guild_id, context.discord_id, context.username, context.level,
         "Voided an inactivity point", f"/dashboard/{SECTION}/inactivity",
         {"member": notice.get("username"), "points": notice.get("points")},
+    )
+
+    return {"ok": True, "notice": notice}
+
+
+@router.post("/{guild_id}/AddInactivityPoints/{user_id}")
+async def add_inactivity_points(context: Guild, user_id: str = Path(), body: dict = Body(default_factory=dict)):
+    context.require(permissions.MANAGEMENT, permissions.manage_key(SECTION))
+
+    if not user_id.isdigit():
+        return JSONResponse({"message": "That member could not be read."}, status_code=400)
+
+    notice, refusal = await inactivity_service.add(
+        context.guild_id, user_id, integer(body.get("count"), 1), text(body.get("reason")),
+        context.discord_id, context.username, context.level,
+    )
+    if not notice:
+        return JSONResponse({"message": refusal}, status_code=400)
+
+    broker.publish(context.guild_id, "shiftWave", {"added": user_id})
+    await record(
+        context.guild_id, context.discord_id, context.username, context.level,
+        "Added inactivity points", f"/dashboard/{SECTION}/inactivity",
+        {"member": notice.get("username"), "added": notice.get("added"), "reason": notice.get("reason")},
     )
 
     return {"ok": True, "notice": notice}

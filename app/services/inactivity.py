@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 TIERS = ("warning", "strike", "termination")
 DEFAULT_COOLDOWN = 604_800
+MAX_ADDED = 10
+MAX_REASON = 300
 
 
 def _config(stored: dict) -> dict:
@@ -93,6 +95,7 @@ def serialise(document: dict) -> dict:
         "voided": document.get("voided") is True,
         "voided_by_username": text(document.get("voided_by_username")),
         "voided_at": integer(document.get("voided_at")),
+        "added_by_username": text(document.get("added_by_username")),
     }
 
 
@@ -531,6 +534,92 @@ async def void(guild_id: str, point_id: str, voided_by: str, voided_by_username:
     return notice
 
 
+async def add(
+    guild_id: str,
+    user_id: str,
+    count: int,
+    reason: str,
+    by_id: str,
+    by_username: str,
+    actor_level: int,
+) -> tuple[dict | None, str]:
+    """Give a member points by hand, each carrying the reason given.
+
+    The tier moves and is announced the same way as points from a wave. Points
+    that would terminate somebody automatically are refused unless the person
+    adding them could terminate that member themselves.
+    """
+    if not db.available():
+        return None, "The ledger is unavailable right now, try again shortly."
+
+    reason = text(reason).strip()[:MAX_REASON]
+    if not reason:
+        return None, "Give a reason for the points."
+    if count < 1 or count > MAX_ADDED:
+        return None, f"Add between 1 and {MAX_ADDED} points at a time."
+
+    stored = await settings_service.load(guild_id)
+    config = _config(stored)
+
+    before = await _active_count(guild_id, user_id)
+    after = before + count
+    raw_previous = tier_for(before, config)
+    raw = tier_for(after, config)
+    previous_tier = effective_tier(raw_previous, config)
+    tier = effective_tier(raw, config)
+
+    permissions.forget_level(guild_id, user_id)
+    target_level = await permissions.level_for(guild_id, user_id)
+    if tier == "termination" and tier != previous_tier:
+        refusal = may_terminate(actor_level, target_level)
+        if refusal:
+            return None, f"That many points would terminate them. {refusal}"
+
+    member = await discord.get_member(str(guild_id), str(user_id))
+    user = (member or {}).get("user") or {}
+    if not member:
+        return None, "That member is not in the server."
+    username = user.get("global_name") or user.get("username") or "Unknown member"
+
+    moment = now()
+    documents = [
+        {
+            "_id": new_id(),
+            "guild_id": str(guild_id),
+            "user_id": str(user_id),
+            "username": username,
+            "wave_id": "",
+            "wave_number": 0,
+            "awarded_at": moment,
+            "seconds": 0,
+            "quota": 0,
+            "reason": reason,
+            "added_by": str(by_id),
+            "added_by_username": by_username,
+            "voided": False,
+        }
+        for _ in range(count)
+    ]
+    await db.activity_points_col().insert_many(documents)
+
+    eligible = raw == "termination" and not config["auto_terminate"]
+    newly_eligible = eligible and raw_previous != "termination"
+
+    if tier == "termination" and tier != previous_tier:
+        await _record_termination(guild_id, user_id, username, after, manual=False, level=target_level)
+
+    notice = {
+        **serialise(documents[0]),
+        "points": after,
+        "added": count,
+        "tier": tier,
+        "tier_changed": True,
+        "eligible": newly_eligible,
+    }
+    await _remember_removed(guild_id, await _notify(guild_id, config, [notice]))
+    return notice, ""
+
+
 async def _record_termination(
     guild_id: str,
     user_id: str,
@@ -709,6 +798,9 @@ async def _notify(
                 "wave_number": integer(notice.get("wave_number")),
                 "manual": notice.get("manual") is True,
                 "eligible": notice.get("eligible") is True,
+                "added": integer(notice.get("added")),
+                "reason": text(notice.get("reason")),
+                "added_by_username": text(notice.get("added_by_username")),
                 "terminated_by_username": text(notice.get("terminated_by_username")),
                 "reinstate": reinstating,
                 "restore_roles": [str(role) for role in notice.get("restore_roles") or []],
