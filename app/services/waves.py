@@ -221,6 +221,20 @@ async def rank(guild_id: str, documents: list[dict]) -> list[dict]:
     return ranked
 
 
+def shift_type(document: dict) -> str:
+    return text(document.get("Type")).strip() or "Default"
+
+
+async def rank_by_type(guild_id: str, documents: list[dict]) -> dict[str, list[dict]]:
+    """Rankings for each shift type, when the shifts cover more than one."""
+    grouped: dict[str, list[dict]] = {}
+    for document in documents:
+        grouped.setdefault(shift_type(document), []).append(document)
+    if len(grouped) < 2:
+        return {}
+    return {name: await rank(guild_id, grouped[name]) for name in sorted(grouped, key=str.lower)}
+
+
 def _freeze(document: dict, cutoff: int) -> dict:
     """Close an in progress shift at the cutoff so its time counts here."""
     frozen = dict(document)

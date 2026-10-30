@@ -51,12 +51,14 @@ async def get_wave(context: Guild, wave_id: str = Path()) -> dict:
         return {
             **wave_service.summary(document),
             "rankings": rankings,
+            "by_type": await wave_service.rank_by_type(context.guild_id, live),
             "total_seconds": sum(entry["seconds"] for entry in rankings),
             "total_shifts": len(live),
             "staff_count": len(rankings),
         }
 
     detail = wave_service.detail(document)
+    detail["by_type"] = await wave_service.rank_by_type(context.guild_id, document.get("shifts") or [])
 
     # A closed wave keeps the names it was frozen with, but pictures change, so
     # they are read fresh. Waves frozen before pictures were stored have none.
